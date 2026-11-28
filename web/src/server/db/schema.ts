@@ -9,6 +9,7 @@ import {
   bigserial,
   date,
   index,
+  integer,
   pgEnum,
   pgTable,
   text,
@@ -83,6 +84,8 @@ export const processedEmails = pgTable(
   {
     emailId: text("email_id").primaryKey(),
     status: processedEmailStatusEnum("status").notNull(),
+    /** Failed attempts so far; rows with attempts >= 3 are permanent. */
+    attempts: integer("attempts").notNull().default(0),
     /** Truncated error class/message. Never email content. */
     error: text("error"),
     processedAt: timestamp("processed_at", { withTimezone: true }).notNull().defaultNow(),

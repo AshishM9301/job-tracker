@@ -55,13 +55,19 @@ task before the previous one's definition of done is met.
   - Implement `check_model_available()` (GET `/api/tags`, name match, clear error).
   - Implement `extract(email) -> Extraction` with `format=model_json_schema()`,
     `temperature=0`, 12 000-char body cap, one repair retry, no body logging.
+  - Keep failure classes distinct: invalid output after the repair retry raises
+    `ExtractionFailed`; transport problems (unreachable, timeout, 5xx) raise a transport
+    error and are never converted into `ExtractionFailed`. The extractor never writes to
+    the database.
   - Implement `pytest` tests that replay every sample and compare against its
     `.expected.json` (skipped when Ollama is unreachable, marked `llm`).
   - Add pure unit tests for schema validation and the retry path with a fake client.
 - **Outputs:** extractor module, passing unit tests, an optional `llm` test marker.
 - **Done when:** all 8 fixtures validate against the pydantic model, the two
   non-job-related fixtures return `is_job_related=false`, the injection fixture returns
-  exactly its 2 jobs, and invalid output triggers exactly one retry before `failed`.
+  exactly its 2 jobs, invalid output triggers exactly one repair retry before
+  `ExtractionFailed`, and a fake timeout surfaces as a transport error (not a validation
+  failure).
 
 ### [ ] 4. gmail_client + filter + worker pipeline writing to Postgres
 
@@ -69,26 +75,44 @@ task before the previous one's definition of done is met.
   `scripts/gmail_auth.py`.
 - **Do:**
   - Implement `scripts/gmail_auth.py` (readonly scope only) and run it on the host.
-  - Implement `gmail_client`: windowed `messages.list`, metadata + text/plain body
-    extraction, pagination cap, token refresh from the read-only mount.
+  - Implement `gmail_client`: fixed `GMAIL_LOOKBACK_DAYS` window (`after:` on every run),
+    newest-first pagination, metadata + text/plain body extraction, token refresh from the
+    read-only mount.
   - Implement `filter.py` as a pure function + unit tests (domains, keywords, negatives).
-  - Implement `pipeline.run_batch()` per SPEC §7, including `dedupe_key`, upsert,
-    `status_history` on insert only, `processed_emails` ledger.
+  - Implement the link module: one pure function returning `(normalized_link, dedupe_key)`
+    with per-source rules — LinkedIn `/jobs/view/<id>`, Indeed `jk`, Naukri path/query id,
+    generic URL cleanup (`utm_*`, `ref`, `trk`, session params, fragment, host case), and
+    the `text:<sha256>` fallback when there is no URL. Unit tests for every branch,
+    including tracking-URL variants of the same posting collapsing to one key.
+  - Implement `pipeline.run_batch()` per SPEC §7: retry pass from
+    `list_retryable_failed_ids(3)` first (max 100 per run), then up to 500 unprocessed
+    candidates from the window; skip every id already in the ledger during the window
+    pass; `status_history` on insert only; `processed_emails` upsert with `attempts`.
+  - Implement the link-conflict fallback: savepoint around the upsert, rollback to it on a
+    `jobs_link_unique` violation, then apply the same fill-empty-only update to the row
+    found by `link`. The email must still succeed.
   - Replace the "not implemented" stubs in `run.py`; wire `--once`.
 - **Outputs:** a real batch that inserts jobs and ledger rows; `pytest` green.
 - **Done when:** running the batch twice over the same fixtures inserts zero duplicate
-  jobs/history rows, a deliberately broken email becomes `failed` without aborting the
-  batch, and logs contain only IDs and counts.
+  jobs/history rows; a broken email becomes `failed` with `attempts=1`; a second failure
+  gives `attempts=2`; a third makes it permanent; a simulated Ollama timeout writes **no**
+  `processed_emails` row and is retried on the next run; a forced link conflict updates the
+  existing row instead of failing the email; normalization tests cover LinkedIn, Indeed,
+  Naukri, generic URLs and no-link rows; logs contain only IDs and counts.
 
 ### [ ] 5. dashboard: table view + filters
 
-- **Inputs:** task 2, `jobs.list`, `jobs.stats`, `jobs.exportCsv` contracts.
+- **Inputs:** task 2, task 4 (normalized links and dedupe), `jobs.list`, `jobs.stats`,
+  `jobs.exportCsv` contracts.
 - **Do:** implement `jobs.list`/`jobs.stats` server-side (keyset pagination, filters,
   sorting); build `/` with `FilterBar`, search (debounced), sortable headers, pagination,
-  empty/loading/error states, status badges.
+  empty/loading/error states, status badges. Render and export the stored `jobs.link`
+  as-is; never reconstruct or expose raw tracking URLs.
 - **Outputs:** working table view over real data.
-- **Done when:** every filter combination returns correct rows, URL query state is
-  shareable/reload-safe, and `typecheck` + `build` pass.
+- **Done when:** every filter combination returns correct rows; URL query state is
+  shareable/reload-safe; `typecheck` + `build` pass; two alerts that point to the same
+  posting via different tracking parameters render as one row with the normalized link;
+  the CSV export contains no `utm_*`/`trk` parameters and no duplicate rows.
 
 ### [ ] 6. dashboard: kanban + status history + job detail
 
@@ -143,6 +167,33 @@ task before the previous one's definition of done is met.
 
 ---
 
+## Known limitations
+
+- **No-link → link duplicates.** A job first stored without a URL gets a `text:` dedupe
+  key. If a later email supplies a URL, the `link:`/source key differs and a second row
+  appears. Mitigation is designed in SPEC §5.1 (merge on the text hash) and deferred.
+- **Cross-source duplicates are not merged.** The same role on LinkedIn and Indeed has
+  two different source ids and remains two rows.
+- **Retry budget.** Failed emails are retried only while `attempts < 3`, at most 500
+  messages per run. A large backlog drains over several runs.
+- **Deleted messages.** A message deleted from Gmail cannot be fetched; if it is in the
+  retry queue, every run logs a 404 and writes no ledger row, so it stays retryable
+  indefinitely. There is no UI to dismiss it yet.
+- **Portal URL drift.** If a portal changes its URL shape, source-id extraction falls back
+  to generic URL or text keys and may produce duplicates until the rule is updated.
+- **Single user, no auth.** The UI is localhost-only by design; there is no login.
+
+## Resolved versions
+
+Empty for now. Populate from the lockfiles (`web/package-lock.json` and the Python lock)
+at scaffold time; never copy versions from memory into docs or config.
+
+| Component | Resolved version | Source |
+|---|---|---|
+| _(none yet)_ | | |
+
+---
+
 ## Conventions
 
 - **TypeScript:** `strict: true`; no `any` at module boundaries; prefer `unknown` +
@@ -153,8 +204,9 @@ task before the previous one's definition of done is met.
 - **Functions:** small, single-purpose, pure where possible. Filtering, dedupe-key
   building and CSV escaping must be pure and unit-tested.
 - **Python:** 3.11, full type hints, `ruff` (lint + format, line length 100), `pytest`.
-  No bare `except:`; catch narrow exceptions and mark the email failed. Parameterized
-  SQL only — never f-string a query.
+  No bare `except:`; catch narrow exceptions. Invalid LLM output marks the email failed;
+  transient Ollama/Gmail/network errors leave it unprocessed and write no ledger row
+  (SPEC §6.3). Parameterized SQL only — never f-string a query.
 - **Naming:** DB snake_case, TypeScript camelCase, Python snake_case. Status strings are
   the single lowercase set from SPEC §5 and are never re-mapped in the UI.
 - **Secrets:** never log, never commit, never bake. Log email IDs, counts, durations and

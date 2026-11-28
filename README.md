@@ -20,7 +20,7 @@ not implemented yet. See `SPEC.md` and `NOTES.md`.
 - Docker Engine / Docker Desktop with Compose v2
 - [Ollama](https://ollama.com) installed on the **host** (not in Docker) with the model
   pulled: `ollama pull qwen2.5:7b`
-- Node.js 22 (only for host-side `drizzle-kit` / web development)
+- Node.js LTS (only for host-side `drizzle-kit` / web development)
 - Python 3.11 (only for the one-time Gmail auth script)
 - A Google Cloud project with the Gmail API enabled and an OAuth client of type
   **Desktop app**; download its JSON as `secrets/credentials.json`

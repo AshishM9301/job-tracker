@@ -92,25 +92,26 @@ Startup order: `db` healthy → `migrate` runs to completion → `web` and `work
 
 ```
 Gmail API
-  │  users.messages.list(q="after:<epoch>")
+  │  after:<now - GMAIL_LOOKBACK_DAYS>  +  retryable failed ids from the ledger
   ▼
-[1] fetch candidate message IDs
-  │      skip ids present in processed_emails
+[1] collect up to 500 candidates: retryable failures first, then newest
+  │  unprocessed ids in the window (ledger ids skipped during pagination)
   ▼
 [2] cheap filter (sender domain + keywords, no body sent anywhere)
   │  fail ──▶ processed_emails(status='skipped')  ── done
   ▼
 [3] Ollama POST /api/chat, format = JSON Schema, temperature 0
-  │
+  │  transport error ──▶ log, write NO ledger row, retried next run
   ▼
 [4] strict validation (pydantic)
   │  invalid ──▶ retry once with repair prompt
-  │  still invalid ──▶ processed_emails(status='failed', error=truncated)
+  │  still invalid ──▶ processed_emails(status='failed', attempts+1)
   ▼
 [5] is_job_related == false ──▶ processed_emails(status='skipped')
   │
   ▼
 [6] per job: upsert jobs ON CONFLICT (dedupe_key)
+  │            link unique violation ──▶ savepoint, update the row found by link
   │            new row only ──▶ status_history(status='new')
   ▼
 [7] processed_emails(status='ok')
@@ -119,7 +120,7 @@ Gmail API
 Next.js dashboard (tRPC → Drizzle → Postgres)
 ```
 
-Every step 3–7 is wrapped per message in `try/except`; a failure marks that email `failed` and the batch continues.
+Every message is isolated. Invalid LLM output after the repair retry marks that email `failed` (`attempts + 1`) and the batch continues. Transient errors (Ollama, Gmail, network, DB) write **no** ledger row and are retried on a later run (see §6.3).
 
 ---
 
@@ -183,12 +184,27 @@ CREATE INDEX jobs_created_at_idx  ON jobs (created_at DESC);
 CREATE INDEX jobs_posted_date_idx ON jobs (posted_date DESC);
 ```
 
-`dedupe_key` is computed by the writer:
+`jobs.link` stores the **normalized** URL, never the raw tracking URL. One pure, unit-tested function produces both the normalized link and the `dedupe_key`:
 
-- `link:<normalized link>` when `link` is present (trim, lowercase, strip `#fragment` and common tracking params).
-- `text:<sha256(lower(company)|lower(title)|lower(coalesce(location,'')))>` when `link` is NULL.
+| Case | `dedupe_key` |
+|---|---|
+| LinkedIn URL with `/jobs/view/<id>` | `linkedin:<numeric id>` |
+| Indeed URL with a `jk` query parameter | `indeed:<jk>` |
+| Naukri URL with a job id in the path or query | `naukri:<id>` |
+| Any URL for which no source id was extracted | `link:<normalized url>` |
+| No URL at all | `text:<H>` |
 
-Rationale: `UNIQUE (link)` alone does not dedupe rows with a NULL link (Postgres allows many NULLs), and job alerts often omit links. The worker upserts on `dedupe_key`, so both cases are idempotent. `link` keeps its own UNIQUE constraint as a second guard.
+Normalization rules:
+
+- **LinkedIn:** take the numeric id from `/jobs/view/<id>`; ignore the query string and fragment.
+- **Indeed:** take the `jk` parameter; ignore everything else.
+- **Naukri:** take the job id from the path (trailing numeric segment of a `job-listings-…-<id>` slug) or from a `jobId`-style query parameter. If neither is present, fall back to `link:`.
+- **Generic (`link:`):** lowercase the host, drop the fragment, drop default ports, drop `utm_*`, `ref`, `refId`, `trk`, `trackingId`, `sessionId`, `src` and `campaign` parameters, keep the remaining meaningful query parameters in sorted order.
+- **Text hash:** `H = sha256(lower(company) + "|" + lower(title) + "|" + lower(coalesce(location, '')))`, used only when there is no URL.
+
+Rationale: `UNIQUE (link)` alone does not dedupe rows with a NULL link (Postgres allows many NULLs), and alerts often omit links. The worker upserts on `dedupe_key`, so both cases are idempotent. `link` keeps its own UNIQUE constraint as a second guard; §7.2 step 6 defines how a conflict on that second guard is handled.
+
+**Known limitation (accepted for v1):** a job first seen without a link (`text:` key) and later seen with one (`link:`/`<source>:` key) becomes two rows. Mitigation for a later phase: when inserting a linked row, also look for an existing `text:` row with the same `H` and merge it (keep the richer row, move `status_history`, delete the duplicate).
 
 `source` values (derived by the worker from the sender domain, not by the LLM):
 `linkedin`, `naukri`, `indeed`, `glassdoor`, `wellfound`, `recruiter`, `gmail`, `other`.
@@ -217,9 +233,10 @@ Rules:
 
 ```sql
 CREATE TABLE processed_emails (
-  email_id     text PRIMARY KEY,           -- Gmail message id
+  email_id     text PRIMARY KEY,            -- Gmail message id
   status       processed_email_status NOT NULL,
-  error        text,                       -- truncated, no body content
+  attempts     integer NOT NULL DEFAULT 0,  -- failed attempts so far
+  error        text,                        -- truncated, no body content
   processed_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -227,6 +244,13 @@ CREATE INDEX processed_emails_processed_at_idx ON processed_emails (processed_at
 ```
 
 `email_id` is the natural primary key, so it is UNIQUE by construction. Rows are never deleted in v1 (they are the idempotency ledger). No bodies, subjects or addresses are stored here.
+
+`attempts` counts failed processing attempts:
+
+- `ok` and `skipped` are terminal: never retried, `attempts` unchanged (normally 0).
+- `failed` rows have `attempts >= 1`; each new failure sets `attempts = attempts + 1` and refreshes `processed_at`.
+- `failed` with `attempts < 3` is retryable on later runs; at `attempts >= 3` it is permanent.
+- Transient errors (Ollama, Gmail, network) write **no row at all** (see §6.3).
 
 ---
 
@@ -312,10 +336,13 @@ Sent as the `format` field of `POST {OLLAMA_URL}/api/chat` (structured output). 
 
 - Call 1 with `temperature: 0`, `format: <schema>`, `stream: false`.
 - Validate JSON parse + pydantic schema.
-- On failure: one retry that includes the validation error (field path + reason only, no body) and asks for corrected JSON.
-- Still failing: `processed_emails.status='failed'`, `error` = `"<ErrorClass>: <first 500 chars>"`. Log email ID + error class. Batch continues.
+- On **invalid output**: one repair retry that includes the validation error (field path + reason only, no body) and asks for corrected JSON.
+- Still invalid after the repair retry: write `processed_emails(status='failed', attempts = attempts + 1, error = "<ErrorClass>: <first 500 chars>")`. This is the **only** case that writes a `failed` row. Log the email ID + error class. The batch continues.
 - A model response with `is_job_related: false` is a **success** (`status='skipped'`), not a failure.
-- HTTP/connection errors to Ollama: retry once, then mark `failed` (do not mark `ok`).
+- **Transient errors write no ledger row.** Ollama unreachable, connect/read timeout, HTTP 5xx, connection reset, and Gmail API 429/5xx/network errors are logged with the email ID and error class only; the email stays unprocessed and is retried on a later run. `attempts` is not incremented.
+- **Retry eligibility:** `failed` rows with `attempts < 3` are returned by `list_retryable_failed_ids(3)` and retried; at `attempts >= 3` they stay failed permanently. `ok` and `skipped` rows are never retried. A retry that succeeds overwrites the row with `status='ok'`; the `attempts` count is kept as a diagnostic.
+- A lost database connection is a run-level error: nothing can be persisted, so the run aborts without writing ledger rows and the next scheduled run retries the window.
+- A Gmail 404/410 while fetching a retryable id means the message no longer exists: log it and write no ledger row (consistent with "Gmail errors are transient"). The id therefore stays retryable until a later cleanup feature; see `NOTES.md` → Known limitations.
 
 ---
 
@@ -338,19 +365,24 @@ Config from env: `DATABASE_URL`, `OLLAMA_URL`, `OLLAMA_MODEL`, `SYNC_INTERVAL_HO
 
 ### 7.2 Batch
 
-1. **Window.** Query Gmail `after:<epoch>` where epoch = `max(processed_emails.processed_at) - 24h`, floored at `now - GMAIL_LOOKBACK_DAYS`. First run uses the full lookback. Overlap is intentional; `processed_emails` removes repeats.
-2. **Candidates.** `users.messages.list` paginated (100/page, cap 500/run), newest first. Skip IDs already in `processed_emails`.
+1. **Window (fixed lookback).** Every run queries Gmail with `after:<now - GMAIL_LOOKBACK_DAYS>` (default 7 days). There is no cursor and no `max(processed_at)` calculation.
+2. **Candidates.** Two sources, one budget of 500 messages per run:
+   - retryable failures first: `list_retryable_failed_ids(3)`, sliced to at most 100 per run so a failure backlog cannot starve new mail; fetched by id so they are retried even if older than the window;
+   - then the window: `users.messages.list` paginated (100/page), newest first, skipping **every** id already present in `processed_emails` during pagination (retryable failures were already queued by the retry pass). Stop when 500 unprocessed candidates have been collected or the window is exhausted.
+
+   Because the cap counts *unprocessed* candidates rather than raw list results, older unprocessed messages inside the lookback are still reached on later runs; the ledger makes this automatic and no cursor is needed.
 3. **Fetch metadata.** `users.messages.get(format='metadata', metadataHeaders=['From','Subject','Date'])` plus a text/plain body extraction (HTML stripped if needed). Bodies live in memory only.
 4. **Cheap filter** (`filter.py`, pure function, unit-tested):
    - sender domain in allowlist (`linkedin.com`, `naukri.com`, `indeed.com`, `glassdoor.com`, `wellfound.com`, `lever.co`, `greenhouse.io`, `workday.com`, …), **or**
    - subject/body matches a keyword (`job`, `hiring`, `application`, `interview`, `opportunity`, `vacancy`, `role`, `position`).
    - Fail → `processed_emails(status='skipped')`, never call the LLM.
-5. **LLM extraction** per §6, body truncated to 12 000 chars before sending.
+5. **LLM extraction** per §6, body truncated to 12 000 chars before sending. Invalid output after the repair retry → `failed` with `attempts + 1`; transport errors → no ledger row.
 6. **Persist** in one transaction per email:
    - `INSERT … ON CONFLICT (dedupe_key) DO UPDATE` filling only empty columns (`location`, `apply_email`, `posted_date`, `link`) and `updated_at`. Never touch `status`, `notes`, `applied_at`, `draft_id` — those belong to the user.
    - `RETURNING (xmax = 0) AS inserted` distinguishes new rows; insert `status_history('new')` only for new rows.
-   - `INSERT INTO processed_emails … ON CONFLICT (email_id) DO NOTHING`.
-7. **Report.** Log `run_id`, counts: fetched, skipped_by_filter, llm_ok, llm_failed, jobs_inserted, jobs_updated, duration.
+   - **Link conflict fallback.** `ON CONFLICT (dedupe_key)` does not cover the `jobs_link_unique` index. Wrap the insert in a `SAVEPOINT`; if it raises a unique violation on `jobs_link_unique`, `ROLLBACK TO SAVEPOINT`, look up the existing row by `link`, and apply the same fill-empty-only update to it (counted as an update, `inserted = false`). This must never abort the email. Without the savepoint the failed statement would poison the surrounding transaction.
+   - `INSERT INTO processed_emails (email_id, status, attempts, error, processed_at) VALUES (…, 1, …, now()) ON CONFLICT (email_id) DO UPDATE SET status = excluded.status, attempts = processed_emails.attempts + 1, error = excluded.error, processed_at = now()` when marking `failed`; `ok`/`skipped` write their status without incrementing `attempts`.
+7. **Report.** Log `run_id`, counts: fetched, retried, skipped_by_filter, skipped_by_llm, llm_failed, jobs_inserted, jobs_updated, duration.
 
 ### 7.3 Scheduler
 
@@ -431,7 +463,7 @@ Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook ove
 | `OLLAMA_URL` | worker | `http://host.docker.internal:11434` | host machine |
 | `OLLAMA_MODEL` | worker | `qwen2.5:7b` | must be pulled on the host |
 | `SYNC_INTERVAL_HOURS` | worker | `3` | float allowed, min 0.25 |
-| `GMAIL_LOOKBACK_DAYS` | worker | `7` | first-run window / floor |
+| `GMAIL_LOOKBACK_DAYS` | worker | `7` | fixed window applied on every run |
 | `GMAIL_CREDENTIALS_FILE` | worker | `/secrets/credentials.json` | read-only mount |
 | `GMAIL_TOKEN_FILE` | worker | `/secrets/token.json` | read-only mount |
 | `LOG_LEVEL` | worker, web | `INFO` | |
@@ -446,19 +478,19 @@ Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook ove
 
 Each entry: decision → why.
 
-1. **Added `jobs.dedupe_key` (UNIQUE) alongside `link` (UNIQUE).** `UNIQUE (link)` does not dedupe NULL links, and many alerts omit URLs. The key is deterministic (`link:…` or hash of company/title/location), so the worker can use `ON CONFLICT` for every row.
+1. **Added `jobs.dedupe_key` (UNIQUE) alongside `link` (UNIQUE), with per-source keys.** `UNIQUE (link)` does not dedupe NULL links, and many alerts omit URLs. LinkedIn/Indeed/Naukri ids survive tracking-URL churn, other URLs are normalized, and no-link rows use a company/title/location hash. The raw tracking URL is never stored. Accepted limitation: a no-link row that later gains a link can duplicate (see §5.1).
 2. **`source` is derived by the worker from the sender domain, not by the LLM.** Deterministic, free, and immune to hallucination. Unknown domains → `recruiter` or `other` based on the filter.
 3. **No DB-level status transition matrix.** Any status can follow any other (kanban freedom, manual corrections). The invariant enforced instead is "every real change appends history".
 4. **Upserts never overwrite user-owned fields.** Re-processing an email must not reset `status`, `notes`, `applied_at` or `draft_id`. Only empty extraction fields are filled.
 5. **`updated_at` is set by the writer, not a DB trigger.** The web app uses Drizzle's `$onUpdate`; the worker sets it explicitly in SQL. One trigger would be cleaner but adds migration surface; revisit if a third writer appears.
-6. **Gmail window uses an overlap + ledger instead of a cursor table.** No extra state to corrupt; `processed_emails` is the source of truth. Cost is a few redundant `messages.get` calls on the 24 h overlap, which is acceptable.
+6. **Fixed `GMAIL_LOOKBACK_DAYS` window on every run; the ledger is the only skip mechanism.** No cursor table and no `max(processed_at)` arithmetic. The 500/run budget counts *unprocessed* candidates, so a backlog drains over consecutive runs instead of being starved by the newest messages.
 7. **Bodies are never persisted.** Only `email_id`, status and a truncated error. This keeps the DB safe to back up and makes "no bodies in logs" easy to audit.
 8. **Secrets live in `secrets/`** (gitignored) rather than the repo root, so a single ignore rule covers credentials and tokens and compose mounts one directory. `scripts/gmail_auth.py` writes there by default.
 9. **`DATABASE_URL` uses the container hostname `db`.** Host-side `drizzle-kit` needs `DATABASE_URL=postgresql://…@localhost:5432/…`; documented in README. A single URL cannot serve both contexts without templating.
-10. **Stack versions: Next.js 15 (App Router), React 19, tRPC v11, zod 4, Drizzle ORM/Kit, Tailwind 4, Node 22.** Current stable line at planning time. `z.string().uuid()` / `.email()` are used instead of zod-4-only helpers so the code still type-checks if zod is pinned back to 3.
+10. **Do not pin or claim library versions from memory.** The stack is fixed at the major level: Next.js (App Router), React, tRPC, zod, Drizzle ORM/Kit, Tailwind, Node LTS; Python 3.11 (project requirement). `web/package.json`, `worker/requirements.txt` and the Docker base images currently contain planning-time placeholders and must be treated as unverified. At scaffold time, resolve with the package manager, commit the lockfiles, and record the resolved versions in `NOTES.md` → "Resolved versions". Never hand-pin from memory.
 11. **No `superjson`.** All dates are ISO strings, which keeps the tRPC payloads and CSV export trivially serializable and avoids transformer coupling.
 12. **pydantic v2 mirrors the JSON Schema; the schema in this document is the contract.** The worker generates the request schema from the pydantic model (`model_json_schema()`) so code and docs cannot drift, and validates responses with the same model. If a given Ollama build rejects `pattern`/`maxItems` in a grammar, the fallback is to drop those keywords from the generated schema and rely on pydantic (recorded risk, not expected with llama.cpp-based Ollama).
-13. **One LLM retry with a repair prompt, then `failed`.** Bounded cost, and a bad email can never stall the batch.
+13. **One LLM repair retry, then a retryable `failed` row.** Only invalid output is a failure. Transport errors write no ledger row, so they are retried without burning the 3-attempt budget. `failed` rows are retried while `attempts < 3`, which bounds cost without losing emails to a flaky Ollama.
 14. **`status_history.id` is `bigserial`.** Insertion order is the timeline order, it indexes cheaply, and it avoids UUID sort ambiguity for rows created in the same millisecond.
 15. **Worker uses raw parameterized SQL via psycopg 3, no ORM.** The schema is owned by Drizzle; a second ORM would duplicate the model. `ON CONFLICT` + `RETURNING (xmax = 0)` is explicit and testable.
 16. **CSV export returns a string, capped at 5 000 rows.** Simplest correct v1; streaming can be added when a real dataset demands it.
@@ -469,6 +501,8 @@ Each entry: decision → why.
 21. **Scheduler runs UTC, one job, `max_instances=1`, `coalesce=True`.** Prevents overlapping batches after a laptop sleep and keeps the schedule predictable.
 22. **Sample fixtures are JSON, not `.eml`.** A flat `{from, subject, date, body}` shape is trivial to load in tests and forces the filter/extractor to work on normalized input; the Gmail client is the only place that knows MIME.
 23. **Relative dates are dropped, never computed.** "Posted 2 days ago" → `null`; the email's `Date` header is not a reliable posting date and computing one silently invents data.
+24. **`attempts` lives on `processed_emails`, not in a separate table.** One row per message keeps the ledger single-key and idempotent; the 3-attempt cap is enforced in the query (`status = 'failed' AND attempts < 3`). The retry pass is capped at 100 ids per run so a failure backlog cannot starve new mail. No cleanup job is needed in v1.
+25. **Link unique violations use a savepoint + update-by-link fallback.** `ON CONFLICT (dedupe_key)` cannot cover a second unique index, and catching the violation inside the same transaction requires `ROLLBACK TO SAVEPOINT`. The fallback applies the same fill-empty-only rule, so a duplicate URL can never fail an email.
 
 ---
 
