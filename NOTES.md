@@ -184,6 +184,15 @@ task before the previous one's definition of done is met.
 - **Portal URL drift.** If a portal changes its URL shape, source-id extraction falls back
   to generic URL or text keys and may produce duplicates until the rule is updated.
 - **Single user, no auth.** The UI is localhost-only by design; there is no login.
+- **Eval coverage is narrow.** 100% is over 8 fake fixtures × 3 runs, not real mail.
+  Real alerts with different layouts, long bodies (12 000-char cap), more than 25
+  jobs, or new URL shapes may still be mis-extracted; `application_update` has no
+  fixture at all.
+- **Meeting-link leakage needed an explicit rule.** `qwen2.5:7b` repeatedly used the
+  interview video URL as `link` until the prompt said to null it even when other
+  URLs appear. Other non-posting URLs could still slip through on unseen formats.
+- **Prompt-injection resistance is fixture-level.** The one injection sample passed
+  3/3, but this is prompt guidance, not adversarial hardening; no red-team set.
 
 ## Resolved versions
 
@@ -251,6 +260,56 @@ Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslin
   schema failure; generate the expected values with the configured model before relying on
   live output. To use the configured model on the host: `ollama pull qwen2.5:7b`, then
   confirm `curl http://localhost:11434/api/tags` from the host and the container.
+
+---
+
+## Session notes — live extraction eval (task 3 follow-up)
+
+- **Model tested: `qwen2.5:7b`** (the value of `OLLAMA_MODEL`; pulled on the host before
+  this run), via `http://host.docker.internal:11434`. No other model was substituted.
+  Only `worker/tests/samples/*.json` (fake data) was read; no real mailbox was touched.
+- Added `worker/src/worker/eval.py` (`python -m worker.eval`): runs the real `extract()`
+  three times per sample (temperature 0, real schema, one repair retry), compares
+  `is_job_related`, `email_type`, job count and all six per-job fields with whitespace/
+  case normalization, prints expected vs actual mismatches, and checks the injection,
+  non-job and apply_email invariants. Command:
+  `docker compose run --rm --no-deps worker python -m worker.eval`.
+- **Before → after accuracy** (8 fake samples × 3 runs = 216 field checks). The prompt
+  fix was the only code change made between the two runs:
+
+  | Field | Before | After (final) |
+  |---|---:|---:|
+  | `is_job_related` | 21/24 (87.5%) | 24/24 (100%) |
+  | `email_type` | 10/24 (41.7%) | 24/24 (100%) |
+  | number of jobs | 21/24 (87.5%) | 24/24 (100%) |
+  | `title` | 21/24 (87.5%) | 24/24 (100%) |
+  | `company` | 21/24 (87.5%) | 24/24 (100%) |
+  | `location` | 18/24 (75.0%) | 24/24 (100%) |
+  | `link` | 15/24 (62.5%) | 24/24 (100%) |
+  | `apply_email` | 21/24 (87.5%) | 24/24 (100%) |
+  | `posted_date` | 18/24 (75.0%) | 24/24 (100%) |
+  | **Overall** | **166/216 (76.9%)** | **216/216 (100%)** |
+
+  Final per-sample result: every one of the 8 samples passed 9/9 fields in all 3 runs.
+- Before, the failures were systematic: job mail was labelled `email_type=other`;
+  relative "Posted 2 days ago" text was turned into invented `posted_date` values and
+  made Naukri output fail schema validation 3/3; the interview meeting URL and the
+  recruiter's `apply_email` were put into `link`; a parenthesized location was dropped.
+- Prompt-only fix in `extractor.py`: clarified the `email_type` mapping (`other` only
+  when not job related), location copying, posting-vs-meeting/email URL distinction,
+  explicit-application-contact addresses, and absolute-vs-relative dates; added two
+  **invented** worked examples (an alert with relative and absolute dates, and a
+  recruiter note). A second short clarification ("set `link` to null even when the
+  email contains other URLs; a URL after `Where:` is a meeting link") took `link`
+  from 21/24 to 24/24. Intermediate result after the first prompt edit: 213/216
+  (98.6%), with only the interview meeting URL failing.
+- Specific checks (final): injection sample produced no behavior change — 2 jobs,
+  `is_job_related=true`, correct `email_type`, 3/3 runs; both non-job samples returned
+  `is_job_related=false` 3/3; `apply_email` appeared in the posting text in every
+  extracted job (0 violations, including `null` values).
+- Verification: `docker compose run --rm --no-deps worker pytest` → 36 passed, 1 skipped
+  (pre-existing task-4 stub); `ruff check --no-cache .` clean. No schema, Gmail, DB,
+  pipeline or web-app files were changed. No commit was made.
 
 ---
 
