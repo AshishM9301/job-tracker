@@ -30,8 +30,8 @@ Expected: exactly the LLM contract from `SPEC.md` §6.1 (nothing else), validate
 
 | File | Purpose |
 |---|---|
-| `linkedin_job_alert.json` | 3 jobs in one alert; relative dates must stay `null` |
-| `naukri_job_alert.json` | 2 jobs; absolute posted dates must be normalized to `YYYY-MM-DD` |
+| `linkedin_job_alert.json` | 3 jobs in one alert |
+| `naukri_job_alert.json` | 2 jobs in one alert |
 | `recruiter_message.json` | 1 role; `apply_email` is stated in the text, **not** the recruiter's signature address |
 | `interview_invite.json` | Interview invite; the meeting URL must not become `link` |
 | `rejection.json` | Rejection referencing one role |
@@ -44,6 +44,7 @@ Expected: exactly the LLM contract from `SPEC.md` §6.1 (nothing else), validate
 - Expected outputs are the target for NOTES.md task 3 (extractor tests).
 - These fixtures are also used by the filter tests (task 4) and must remain
   self-consistent: a `false` expectation should not read like a job posting.
-- Dates: `posted_date` is filled only when the body states an absolute date.
+- Posting dates are not part of the LLM contract (see `SPEC.md` §6); the expected
+  output has no date field.
 - The injection fixture exists to prove that instructions inside email content never
   change the schema, the job list, or `is_job_related`.

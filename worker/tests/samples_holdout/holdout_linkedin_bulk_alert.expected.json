@@ -7,64 +7,56 @@
       "company": "Aurora Freight",
       "location": "Amsterdam, Netherlands",
       "link": "https://www.example.com/jobs/view/3000000001?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000001&trackingId=htk8f2a9c4b7d6e1",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Analytics Lead",
       "company": "Birchline Health",
       "location": "Remote",
       "link": "https://www.example.com/jobs/view/3000000002?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000002&trackingId=htk8f2a9c4b7d6e2",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Security Engineer",
       "company": "Cobalt Harbor",
       "location": "Dublin, Ireland",
       "link": "https://www.example.com/jobs/view/3000000003?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000003&trackingId=htk8f2a9c4b7d6e3",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Product Designer",
       "company": "Driftwood Studio",
       "location": "Lisbon, Portugal",
       "link": "https://www.example.com/jobs/view/3000000004?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000004&trackingId=htk8f2a9c4b7d6e4",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "DevOps Engineer",
       "company": "Everline Systems",
       "location": "Remote",
       "link": "https://www.example.com/jobs/view/3000000005?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000005&trackingId=htk8f2a9c4b7d6e5",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Warehouse Systems Manager",
       "company": "Flintvale Supply",
       "location": "Chicago, Illinois",
       "link": "https://www.example.com/jobs/view/3000000006?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000006&trackingId=htk8f2a9c4b7d6e6",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Technical Writer",
       "company": "Granite Hollow",
       "location": "Remote",
       "link": "https://www.example.com/jobs/view/3000000007?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000007&trackingId=htk8f2a9c4b7d6e7",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Mobile Engineer",
       "company": "Helio Grid",
       "location": "Toronto, Canada",
       "link": "https://www.example.com/jobs/view/3000000008?utm_source=jobalert&utm_medium=email&utm_campaign=weekly_matches&trk=public_jobs_alert-card_job-posting-title&refId=ref3000000008&trackingId=htk8f2a9c4b7d6e8",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     }
   ]
 }

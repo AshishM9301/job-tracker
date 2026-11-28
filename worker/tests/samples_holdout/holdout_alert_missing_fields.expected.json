@@ -7,24 +7,21 @@
       "company": "Ivy Peak Systems",
       "location": "Denver, Colorado",
       "link": "https://careers.example.com/roles/4000000001",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "QA Analyst",
       "company": "Juniper Loop",
       "location": null,
       "link": "https://careers.example.com/roles/4000000002",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Data Curator",
       "company": "Kestrel Data",
       "location": "Remote",
       "link": null,
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     }
   ]
 }

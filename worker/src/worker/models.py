@@ -28,7 +28,6 @@ class ExtractedJob(BaseModel):
     location: str | None = Field(default=None, max_length=200)
     link: str | None = Field(default=None, max_length=2000)
     apply_email: str | None = Field(default=None, max_length=320)
-    posted_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 class Extraction(BaseModel):

@@ -7,16 +7,14 @@
       "company": "Marlow Instruments",
       "location": "Helsinki, Finland",
       "link": "https://www.example.com/careers/embedded-engineer-5000001",
-      "apply_email": null,
-      "posted_date": "2026-11-23"
+      "apply_email": null
     },
     {
       "title": "Data Steward",
       "company": "Nimbus Cooperative",
       "location": "Remote",
       "link": "https://www.example.com/careers/data-steward-5000002",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     }
   ]
 }

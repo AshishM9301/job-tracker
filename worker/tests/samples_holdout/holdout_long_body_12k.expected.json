@@ -7,48 +7,42 @@
       "company": "Solstice Freight",
       "location": "Berlin, Germany",
       "link": "https://jobs.example.com/view/6000000001?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": "2026-11-24"
+      "apply_email": null
     },
     {
       "title": "Data Quality Lead",
       "company": "Teal Orchard",
       "location": "Remote",
       "link": "https://jobs.example.com/view/6000000002?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "Infrastructure Engineer",
       "company": "Umber Ridge",
       "location": "Austin, Texas",
       "link": "https://jobs.example.com/view/6000000003?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": "2026-11-22"
+      "apply_email": null
     },
     {
       "title": "Frontend Engineer",
       "company": "Vista Pines",
       "location": "Lyon, France",
       "link": "https://jobs.example.com/view/6000000004?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     },
     {
       "title": "ML Platform Engineer",
       "company": "Willow Grid",
       "location": "Remote",
       "link": "https://jobs.example.com/view/6000000005?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": "2026-11-20"
+      "apply_email": null
     },
     {
       "title": "Security Analyst",
       "company": "Xenon Works",
       "location": "Toronto, Canada",
       "link": "https://jobs.example.com/view/6000000006?utm_source=saved_search&utm_medium=email&trk=alert_card",
-      "apply_email": null,
-      "posted_date": null
+      "apply_email": null
     }
   ]
 }

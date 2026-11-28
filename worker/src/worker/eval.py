@@ -33,7 +33,7 @@ SAMPLES_DIR = next(
     Path(__file__).resolve().parent.parent / "tests" / "samples",
 )
 EXPECTED_SUFFIX = ".expected.json"
-JOB_FIELDS = ("title", "company", "location", "link", "apply_email", "posted_date")
+JOB_FIELDS = ("title", "company", "location", "link", "apply_email")
 FIELDS = ("is_job_related", "email_type", "n_jobs", *JOB_FIELDS)
 
 

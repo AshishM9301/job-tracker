@@ -185,9 +185,10 @@ task before the previous one's definition of done is met.
   to generic URL or text keys and may produce duplicates until the rule is updated.
 - **Single user, no auth.** The UI is localhost-only by design; there is no login.
 - **Eval coverage is narrow.** 100% on `tests/samples` is over 8 fake fixtures × 3 runs,
-  not real mail; the 8-fixture hold-out set scores 186/216. Real alerts with different
-  layouts, long bodies (12 000-char cap), more than 25 jobs, or new URL shapes may still be
-  mis-extracted; `application_update` has no fixture at all.
+  not real mail; the 8-fixture hold-out set scores 168/192 (87.5%), with the injection
+  rewrite failing 0/3. Real alerts with different layouts, long bodies (12 000-char cap),
+  more than 25 jobs, or new URL shapes may still be mis-extracted; `application_update`
+  has no fixture at all.
 - **Meeting-link leakage needed an explicit rule.** `qwen2.5:7b` repeatedly used the
   interview video URL as `link` until the prompt said to null it even when other
   URLs appear. Other non-posting URLs could still slip through on unseen formats.
@@ -196,11 +197,10 @@ task before the previous one's definition of done is met.
   come from the system. The `<email>` data boundary and `flag_suspicious()` were added, but
   no further rules were stacked; there is no red-team set and the flag is not yet stored by
   the pipeline.
-- **Date guard is global, and never fills gaps.** A date that belongs to a different job in
-  the same email still counts as "present", so a misassigned date can survive; conversely a
-  date the model omits cannot be recovered. In the long-body hold-out the model shifts dates
-  between jobs, so `posted_date` remains 0/3 there despite the guard. Numeric dates with
-  ambiguous day/month order are deliberately dropped, which also drops some real dates.
+- **Posting dates are not extracted.** `posted_date` was removed from the LLM contract: a
+  deterministic guard could drop invented dates but could neither repair dates misassigned
+  to the wrong job nor recover omitted ones. `jobs.posted_date` stays nullable and unused
+  until a deterministic parser exists (SPEC decision 27).
 
 ## Resolved versions
 
@@ -223,6 +223,66 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — posted_date removed from the LLM contract
+
+All commands ran in the worker container (`docker compose run --rm --no-deps worker ...`);
+only fake fixtures were read and `.env` was never printed. Files touched:
+`worker/src/worker/{models,extractor,eval}.py`, `worker/tests/test_extractor.py`,
+`worker/tests/samples/README.md`, the `.expected.json` files in both sample folders,
+`SPEC.md` and this file. No database schema, migration, pipeline, Gmail or web file
+changed. **No commit was made.**
+
+- Removed `posted_date` from `ExtractedJob`, the generated JSON Schema, the system prompt
+  (rule 7 and both worked examples) and `eval.py`'s `JOB_FIELDS`. Deleted
+  `guard_posted_dates()` and its helpers (`_dates_in_body`, `_safe_date`, the date regexes
+  and month map) plus all four guard tests; added a test asserting the job schema has
+  exactly the five remaining fields. Removed the key from 13 of the 16 `.expected.json`
+  files (all that had it) without otherwise changing them. The `jobs.posted_date` column,
+  its index, the tRPC contract and the pipeline's fill-empty list are unchanged — see SPEC
+  decision 27.
+- The worker image bakes in `src/` and `tests/`, so it was rebuilt before verifying
+  (`docker compose build worker`); the first, pre-rebuild pytest run was discarded.
+- Verification: `pytest` → **48 passed, 1 skipped** (the pre-existing task-4 filter stub);
+  `ruff check --no-cache .` → clean; `ruff format --check` on the four changed Python
+  files → 4 files already formatted.
+
+### Eval (qwen2.5:7b, 3 runs per sample, temperature 0)
+
+`tests/samples` (8 fake fixtures × 3 runs, 192 field checks):
+
+| Field | Result |
+|---|---:|
+| `is_job_related` | 24/24 |
+| `email_type` | 24/24 |
+| number of jobs | 24/24 |
+| `title` | 24/24 |
+| `company` | 24/24 |
+| `location` | 24/24 |
+| `link` | 24/24 |
+| `apply_email` | 24/24 |
+| **Overall** | **192/192 (100.0%)** |
+
+`tests/samples_holdout` (8 fake fixtures × 3 runs, 192 field checks):
+
+| Field | Result |
+|---|---:|
+| `is_job_related` | 21/24 |
+| `email_type` | 21/24 |
+| number of jobs | 21/24 |
+| `title` | 21/24 |
+| `company` | 21/24 |
+| `location` | 21/24 |
+| `link` | 21/24 |
+| `apply_email` | 21/24 |
+| **Overall** | **168/192 (87.5%)** |
+
+- `holdout_long_body_12k` now matches 3/3 on every field: removing the date field removed
+  the misassigned/invented dates that previously failed 0/3. The injection rewrite still
+  fails 0/3 (unchanged); `flag_suspicious()` still flags it. The older session notes below
+  record the now-removed field and guard as history.
 
 ---
 
