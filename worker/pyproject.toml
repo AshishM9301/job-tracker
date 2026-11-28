@@ -18,4 +18,5 @@ pythonpath = ["src"]
 addopts = "-ra"
 markers = [
   "llm: requires a reachable local Ollama with the configured model",
+  "db: opt-in Postgres tests (RUN_DB_TESTS=1)",
 ]

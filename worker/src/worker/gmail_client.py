@@ -1,20 +1,42 @@
 """Gmail read-only client (SPEC.md §7.2, §8).
 
 Scope is exactly https://www.googleapis.com/auth/gmail.readonly.
-TODO(NOTES task 4): implement message listing, metadata fetch and text/plain
-body extraction. Bodies stay in memory and are never logged or persisted.
+Bodies stay in memory and are never logged or persisted.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import html
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 MAX_MESSAGES_PER_RUN = 500
 PAGE_SIZE = 100
+
+
+class GmailError(RuntimeError):
+    """Base class: auth is run-level, the others leave the email unprocessed."""
+
+
+class GmailAuthError(GmailError):
+    """Missing/invalid/expired Gmail credentials (run-level abort)."""
+
+
+class GmailMessageNotFoundError(GmailError):
+    """Gmail 404/410: the message no longer exists; no ledger row."""
+
+
+class GmailTransientError(GmailError):
+    """Gmail API/network failure; no ledger row, retried on a later run."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,15 +50,223 @@ class RawEmail:
     body: str
 
 
+class _HTMLText(HTMLParser):
+    """Collect visible text from an HTML body using the stdlib only."""
+
+    _SKIPPED = frozenset({"script", "style", "head"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.chunks: list[str] = []
+        self._depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.casefold() in self._SKIPPED:
+            self._depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() in self._SKIPPED and self._depth:
+            self._depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._depth:
+            self.chunks.append(data)
+
+
+def _decode_body(data: str) -> str:
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+
+
+def _strip_html(markup: str) -> str:
+    parser = _HTMLText()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except (ValueError, AssertionError):
+        return ""
+    return html.unescape(" ".join("".join(parser.chunks).split()))
+
+
+def _walk_parts(part: dict[str, Any], plain: list[str], markup: list[str]) -> None:
+    """Prefer text/plain; remember HTML as a fallback. Skip attachments."""
+    mime = str(part.get("mimeType", "")).casefold()
+    body = part.get("body")
+    data = body.get("data") if isinstance(body, dict) else None
+    if data and not part.get("filename") and mime in {"text/plain", "text/html"}:
+        try:
+            decoded = _decode_body(str(data))
+        except (ValueError, binascii.Error):
+            decoded = ""
+        if decoded:
+            (plain if mime == "text/plain" else markup).append(decoded)
+    for child in part.get("parts") or []:
+        if isinstance(child, dict):
+            _walk_parts(child, plain, markup)
+
+
+def _translate_error(exc: Exception) -> GmailError:
+    """Map Gmail/HTTP failures to the three content-free exception classes."""
+    if isinstance(exc, GmailError):
+        return exc
+    response = getattr(exc, "resp", None)
+    status = getattr(response, "status", None)
+    name = type(exc).__name__
+    if status == 401:
+        return GmailAuthError(f"Gmail authorization failed (HTTP 401, {name})")
+    if status in (404, 410):
+        return GmailMessageNotFoundError(f"Gmail message unavailable (HTTP {status}, {name})")
+    if status == 429 or (isinstance(status, int) and 500 <= status < 600):
+        return GmailTransientError(f"Gmail HTTP {status} ({name})")
+    # Connection resets, socket errors and other API quirks are all transient.
+    return GmailTransientError(f"Gmail transport failure ({name})")
+
+
 class GmailClient:
-    def __init__(self, credentials_file: str, token_file: str) -> None:
+    def __init__(
+        self,
+        credentials_file: str,
+        token_file: str,
+        *,
+        service: Any | None = None,
+    ) -> None:
         self._credentials_file = credentials_file
         self._token_file = token_file
+        self._service = service
+        self._owns_service = service is None
 
-    def list_message_ids(self, after_epoch: int, limit: int = MAX_MESSAGES_PER_RUN) -> list[str]:
-        """TODO(NOTES task 4). Paginated users.messages.list, newest first."""
-        raise NotImplementedError("GmailClient.list_message_ids (NOTES.md task 4)")
+    def _build_service(self) -> Any:
+        path = Path(self._token_file)
+        try:
+            path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise GmailAuthError(
+                f"Gmail token file is not readable ({type(exc).__name__}); "
+                "re-run scripts/gmail_auth.py on the host."
+            ) from exc
+        try:
+            from google.auth.exceptions import RefreshError
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+            from googleapiclient.discovery import build
+        except ImportError as exc:
+            raise GmailAuthError(f"Gmail dependencies unavailable ({type(exc).__name__})") from exc
+
+        try:
+            creds = Credentials.from_authorized_user_file(str(path), scopes=[GMAIL_READONLY_SCOPE])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise GmailAuthError(
+                f"Gmail token is invalid ({type(exc).__name__}); "
+                "re-run scripts/gmail_auth.py on the host."
+            ) from exc
+        if creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(Request())
+            except RefreshError as exc:
+                raise GmailAuthError(
+                    "Gmail token refresh failed; re-run scripts/gmail_auth.py on the host."
+                ) from exc
+        if not creds.valid:
+            raise GmailAuthError(
+                "Gmail token is not valid; re-run scripts/gmail_auth.py on the host."
+            )
+        # The credential file is passed for completeness; only the token is
+        # consumed here. Neither file's contents are ever logged.
+        return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+    def _get_service(self) -> Any:
+        if self._service is None:
+            self._service = self._build_service()
+        return self._service
+
+    def _call(self, make_request: Callable[[Any], Any]) -> Any:
+        try:
+            return make_request(self._get_service()).execute()
+        except GmailError:
+            raise
+        except Exception as exc:  # Gmail/httplib2/socket quirks are transient.
+            raise _translate_error(exc) from exc
+
+    def list_message_ids(
+        self,
+        after_epoch: int,
+        limit: int = MAX_MESSAGES_PER_RUN,
+        *,
+        skip: Callable[[str], bool] | None = None,
+    ) -> list[str]:
+        """Newest-first ids in ``after:<epoch>``, counting only unskipped ids."""
+        if limit <= 0:
+            return []
+        ids: list[str] = []
+        seen: set[str] = set()
+        page_token: str | None = None
+        while len(ids) < limit:
+            max_results = min(PAGE_SIZE, limit - len(ids))
+            token = page_token
+
+            def request(service: Any, *, token: str | None = token, size: int = max_results) -> Any:
+                return (
+                    service.users()
+                    .messages()
+                    .list(
+                        userId="me",
+                        q=f"after:{after_epoch}",
+                        maxResults=size,
+                        pageToken=token,
+                    )
+                )
+
+            payload = self._call(request)
+            for item in payload.get("messages") or []:
+                email_id = item.get("id") if isinstance(item, dict) else None
+                if not email_id or email_id in seen:
+                    continue
+                seen.add(email_id)
+                if skip is not None and skip(email_id):
+                    continue
+                ids.append(email_id)
+                if len(ids) == limit:
+                    break
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return ids
 
     def get_message(self, email_id: str) -> RawEmail:
-        """TODO(NOTES task 4). Metadata headers + text/plain body."""
-        raise NotImplementedError("GmailClient.get_message (NOTES.md task 4)")
+        """Fetch one full message and extract headers plus a text body."""
+        payload = self._call(
+            lambda service: service.users().messages().get(userId="me", id=email_id, format="full")
+        )
+        message = payload.get("payload") if isinstance(payload, dict) else None
+        message = message if isinstance(message, dict) else {}
+        headers: dict[str, str] = {}
+        for header in message.get("headers") or []:
+            if not isinstance(header, dict):
+                continue
+            name = str(header.get("name", "")).casefold()
+            if name in {"from", "subject", "date"} and name not in headers:
+                headers[name] = str(header.get("value", ""))
+
+        plain: list[str] = []
+        markup: list[str] = []
+        _walk_parts(message, plain, markup)
+        body = plain[0] if plain else (_strip_html(markup[0]) if markup else "")
+        return RawEmail(
+            email_id=email_id,
+            sender=headers.get("from", ""),
+            subject=headers.get("subject", ""),
+            date_header=headers.get("date", ""),
+            body=body,
+        )
+
+    def close(self) -> None:
+        if self._owns_service and self._service is not None:
+            closer = getattr(self._service, "close", None)
+            if callable(closer):
+                closer()
+
+    def __enter__(self) -> GmailClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

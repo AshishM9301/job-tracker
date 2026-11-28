@@ -2,20 +2,67 @@
 
 The worker never runs migrations and never issues DDL. All writes are
 idempotent: ON CONFLICT for jobs and processed_emails, guarded insert for
-status_history.
-
-TODO(NOTES task 4): implement against web/src/server/db/schema.ts.
+status_history. Email bodies, subjects and senders are never written here.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
+import psycopg
+from psycopg.errors import UniqueViolation
+from psycopg.rows import dict_row
+
 from worker.config import Settings
+from worker.link import normalize_link
 from worker.models import Extraction
 
 logger = logging.getLogger(__name__)
+
+PROCESSED_STATUSES = frozenset({"ok", "skipped", "failed"})
+MAX_ERROR_CHARS = 500
+
+_UPSERT_SQL = """
+INSERT INTO jobs
+    (title, company, location, link, apply_email, source, email_id, dedupe_key, posted_date)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL)
+ON CONFLICT (dedupe_key) DO UPDATE SET
+    location = COALESCE(jobs.location, EXCLUDED.location),
+    apply_email = COALESCE(jobs.apply_email, EXCLUDED.apply_email),
+    link = COALESCE(jobs.link, EXCLUDED.link),
+    updated_at = now()
+RETURNING id, (xmax = 0) AS inserted
+"""
+_UPDATE_BY_LINK_SQL = """
+UPDATE jobs SET
+    location = COALESCE(location, %s),
+    apply_email = COALESCE(apply_email, %s),
+    link = COALESCE(link, %s),
+    updated_at = now()
+WHERE link = %s
+RETURNING id
+"""
+_MARK_FAILED_SQL = """
+INSERT INTO processed_emails (email_id, status, attempts, error, processed_at)
+VALUES (%s, 'failed', 1, %s, now())
+ON CONFLICT (email_id) DO UPDATE SET
+    status = 'failed',
+    attempts = processed_emails.attempts + 1,
+    error = EXCLUDED.error,
+    processed_at = now()
+"""
+_MARK_TERMINAL_SQL = """
+INSERT INTO processed_emails (email_id, status, attempts, error, processed_at)
+VALUES (%s, %s, 0, NULL, now())
+ON CONFLICT (email_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    attempts = processed_emails.attempts,
+    error = NULL,
+    processed_at = now()
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,49 +71,113 @@ class UpsertResult:
     inserted: bool
 
 
+def clean_error(error: str | None) -> str | None:
+    """Truncate and strip line breaks; never include email content here."""
+    if error is None:
+        return None
+    return error[:MAX_ERROR_CHARS].replace("\r", " ").replace("\n", " ")
+
+
+def is_link_conflict(exc: UniqueViolation) -> bool:
+    """True only for the jobs_link_unique index violation."""
+    name = (exc.diag.constraint_name or "").casefold()
+    return name == "jobs_link_unique" or "jobs_link_unique" in str(exc).casefold()
+
+
 class JobStore:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._conn: psycopg.Connection | None = None
+
+    @property
+    def conn(self) -> psycopg.Connection:
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg.connect(self._settings.database_url, row_factory=dict_row)
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None and not self._conn.closed:
+            self._conn.close()
+        self._conn = None
+
+    def __enter__(self) -> JobStore:
+        _ = self.conn
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Explicit transaction; nested calls become psycopg savepoints."""
+        with self.conn.transaction():
+            yield
 
     def is_processed(self, email_id: str) -> bool:
-        """TODO(NOTES task 4).
-
-        True when processed_emails already has a row for this id. Used to skip
-        ids during the window pass; retryable failures are selected separately
-        by list_retryable_failed_ids().
-        """
-        raise NotImplementedError("JobStore.is_processed (NOTES.md task 4)")
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM processed_emails WHERE email_id = %s LIMIT 1", (email_id,))
+            return cur.fetchone() is not None
 
     def list_retryable_failed_ids(self, max_attempts: int) -> list[str]:
-        """TODO(NOTES task 4).
-
-        Return email ids with status='failed' AND attempts < max_attempts,
-        oldest first, so the pipeline can retry them before the window pass.
-        """
-        raise NotImplementedError("JobStore.list_retryable_failed_ids (NOTES.md task 4)")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT email_id FROM processed_emails "
+                "WHERE status = 'failed' AND attempts < %s "
+                "ORDER BY processed_at ASC, email_id ASC",
+                (max_attempts,),
+            )
+            return [str(row["email_id"]) for row in cur.fetchall()]
 
     def upsert_jobs(self, email_id: str, extraction: Extraction, source: str) -> list[UpsertResult]:
-        """TODO(NOTES task 4).
-
-        One transaction: INSERT ... ON CONFLICT (dedupe_key) DO UPDATE filling
-        only empty extraction columns; insert status_history('new') only when
-        RETURNING (xmax = 0) says the row is new. Never touch status, notes,
-        applied_at or draft_id.
-
-        On a jobs_link_unique violation (same normalized link, different dedupe
-        key): ROLLBACK TO SAVEPOINT, then apply the same fill-empty-only update
-        to the row found by link. This must never fail the email.
-        """
-        raise NotImplementedError("JobStore.upsert_jobs (NOTES.md task 4)")
+        """Upsert every extracted job; insert history only for new rows."""
+        results: list[UpsertResult] = []
+        for job in extraction.jobs:
+            link, dedupe_key = normalize_link(job.link, job.title, job.company, job.location)
+            values = (
+                job.title,
+                job.company,
+                job.location,
+                link,
+                job.apply_email,
+                source,
+                email_id,
+                dedupe_key,
+            )
+            try:
+                with self.conn.transaction(), self.conn.cursor() as cur:
+                    cur.execute(_UPSERT_SQL, values)
+                    row = cur.fetchone()
+                    if row is None:
+                        continue
+                    inserted = bool(row["inserted"])
+                    if inserted:
+                        cur.execute(
+                            "INSERT INTO status_history (job_id, status) VALUES (%s, 'new')",
+                            (row["id"],),
+                        )
+                    results.append(UpsertResult(str(row["id"]), inserted))
+            except UniqueViolation as exc:
+                if not is_link_conflict(exc):
+                    raise
+                # The savepoint was rolled back; apply the same fill-empty-only
+                # update to the row that already owns this normalized link.
+                with self.conn.transaction(), self.conn.cursor() as cur:
+                    cur.execute(
+                        _UPDATE_BY_LINK_SQL,
+                        (job.location, job.apply_email, link, link),
+                    )
+                    conflicted = cur.fetchone()
+                    if conflicted is None:
+                        raise
+                    results.append(UpsertResult(str(conflicted["id"]), False))
+        return results
 
     def mark_processed(self, email_id: str, status: str, error: str | None = None) -> None:
-        """TODO(NOTES task 4).
-
-        Upsert the ledger row. status='failed' increments attempts (insert 1,
-        conflict +1) and refreshes processed_at; ok/skipped leave attempts
-        unchanged. error must be truncated and content-free.
-
-        Never call this for transient Ollama/Gmail/network errors: those write
-        no row at all (SPEC §6.3).
-        """
-        raise NotImplementedError("JobStore.mark_processed (NOTES.md task 4)")
+        """Upsert one ledger row. Never call for transient errors."""
+        if status not in PROCESSED_STATUSES:
+            raise ValueError(f"invalid processed_email status: {status}")
+        with self.conn.cursor() as cur:
+            if status == "failed":
+                cur.execute(_MARK_FAILED_SQL, (email_id, clean_error(error)))
+            else:
+                cur.execute(_MARK_TERMINAL_SQL, (email_id, status))

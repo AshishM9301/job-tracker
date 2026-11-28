@@ -2,13 +2,14 @@
 
 ## Current status
 
-**Tasks 1, 2 and 3 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–4 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the placeholder pages and a working
-tRPC `meta.health`/`meta.enums`. The extractor (Ollama client + strict validation) is
-implemented and covered by offline tests; the worker pipeline, scheduler and Gmail code
-remain stubs.
+tRPC `meta.health`/`meta.enums`. The extractor, Gmail client, cheap filter, link
+normalization and worker pipeline are implemented and covered by offline and opt-in
+DB tests. The scheduler remains a task-7 stub; live Gmail access is still pending
+owner action.
 
-Next action: **Task 4 — gmail_client + filter + worker pipeline writing to Postgres.**
+Next action: **Task 5 — dashboard table view + filters.**
 
 ---
 
@@ -71,7 +72,7 @@ task before the previous one's definition of done is met.
   `ExtractionFailed`, and a fake timeout surfaces as a transport error (not a validation
   failure).
 
-### [ ] 4. gmail_client + filter + worker pipeline writing to Postgres
+### [x] 4. gmail_client + filter + worker pipeline writing to Postgres
 
 - **Inputs:** tasks 1–3, `worker/src/worker/{gmail_client,filter,pipeline,db,run}.py`,
   `scripts/gmail_auth.py`.
@@ -223,6 +224,64 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 4 (Gmail, filter, links, pipeline → Postgres)
+
+All Python commands ran in the worker container; the worker image was rebuilt after
+every source/test edit. No real Gmail access, no `.env` output, no git commit. Files
+touched: `worker/src/worker/{gmail_client,filter,link,db,pipeline,run}.py`,
+`worker/pyproject.toml` (`db` marker only), `worker/tests/{test_filter,test_link,
+test_gmail_client,test_pipeline,test_db,test_run,fakes}.py`, `scripts/gmail_auth.py`
+and this file. No schema, migration, web, Gmail-live or task-3 module was changed.
+
+- `link.py`: one pure `normalize_link()` producing `(normalized_link, dedupe_key)` —
+  LinkedIn/Indeed/Naukri ids, generic URL cleanup (default ports, fragment, `utm_*`,
+  `ref`, `refId`, `trk`, `trackingId`, `sessionId`, `src`, `campaign`, sorted query),
+  and `text:<sha256>` fallback. Tracking variants collapse to one key.
+- `filter.py`: `sender_domain`, `source_for_sender` and `is_candidate` (exact or
+  subdomain sender matches OR word-boundary keywords). Spec table is literal: source
+  comes from the **domain label** only, so `careers@initech.example.com` and
+  `recruiting@fabrikam.example.com` are `other`, not `recruiter`.
+- `gmail_client.py`: lazy, injected-service-friendly; scope is `gmail.readonly` only;
+  paginated `after:<epoch>` listing with a skip callback that counts only unskipped
+  ids; recursive body walk preferring `text/plain`, stdlib HTML stripping; 401/404/
+  410/429/5xx/transport mapped to the three content-free exception classes. The
+  token file is never written by the worker.
+- `db.py`: one lazy psycopg 3 connection, parameterized SQL only, nested
+  `conn.transaction()` savepoints, fill-empty-only upserts, history on insert only,
+  and a savepoint fallback for `jobs_link_unique`. The verified diagnostic name is
+  `jobs_link_unique`; the code also falls back to matching the index name in the
+  exception text. `posted_date` is inserted as NULL and never derived from the email
+  `Date` header (SPEC decision 27).
+- `pipeline.py` / `run.py`: retry ids first (cap 100), then the 500-message window;
+  one checked Ollama client per batch; one transaction per email for jobs + ledger;
+  transient errors write no ledger row; `run_once` returns 0 for per-email failures
+  and 1 for auth/Ollama/DB run-level failures. `run_scheduler` stays the task-7 stub.
+- `scripts/gmail_auth.py` implements the host-only installed-app flow with exactly
+  one scope and an offline refresh token. It imports cleanly but **was not run**:
+  live OAuth + live Gmail smoke test remains pending owner action.
+
+Verification (all green):
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm worker ruff check --no-cache .` | All checks passed |
+| `ruff format --check --no-cache <13 touched files>` | 13 files already formatted |
+| `pytest -m "not db and not llm"` | 115 passed, 11 deselected |
+| `RUN_DB_TESTS=1 pytest -m db` | 11 passed |
+| `ruff check --no-cache --config /app/pyproject.toml /scripts/gmail_auth.py` | All checks passed |
+| `python -c "… import gmail_auth …"` | `gmail_auth import ok` |
+
+The prompt's literal `ruff check .` command fails with `Permission denied` on
+`/app/.ruff_cache` (non-root image user); `--no-cache` was used instead. No cache
+file was created in the repo.
+
+New limitation: several roles in one alert that share a generic posting URL collapse
+onto the same `link:`-keyed row via the link-conflict fallback (one row, last-updated
+fields unchanged). This is the accepted generic-URL variant of the no-link→link
+duplicate issue; a per-role key would be needed to keep them separate.
 
 ---
 
