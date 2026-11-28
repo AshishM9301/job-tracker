@@ -35,8 +35,6 @@ SAMPLES_DIR = next(
 EXPECTED_SUFFIX = ".expected.json"
 JOB_FIELDS = ("title", "company", "location", "link", "apply_email", "posted_date")
 FIELDS = ("is_job_related", "email_type", "n_jobs", *JOB_FIELDS)
-NON_JOB_SAMPLES = ("newsletter_not_job_related", "personal_email")
-INJECTION_SAMPLE = "job_alert_prompt_injection"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +51,7 @@ class SampleResult:
     checks: dict[str, list[bool]]
     mismatches: list[Mismatch]
     apply_email_violations: list[str]
+    expected: dict[str, Any]
 
 
 def _norm(value: object) -> object:
@@ -129,7 +128,7 @@ def _run_sample(path: Path, client: OllamaClient, runs: int) -> SampleResult:
         mismatches.extend(run_mismatches)
         if not _apply_email_in_body(actual, body):
             violations.append(f"run {run}: apply_email not present in posting text")
-    return SampleResult(path.stem, checks, mismatches, violations)
+    return SampleResult(path.stem, checks, mismatches, violations, expected)
 
 
 def _print_table(results: list[SampleResult], runs: int) -> None:
@@ -138,10 +137,7 @@ def _print_table(results: list[SampleResult], runs: int) -> None:
     print(header)
     print("-" * len(header))
     for result in results:
-        cells = [
-            f"{sum(result.checks[field])}/{runs}".rjust(12)
-            for field in FIELDS
-        ]
+        cells = [f"{sum(result.checks[field])}/{runs}".rjust(12) for field in FIELDS]
         print(f"{result.name:<{name_width}}  " + "  ".join(cells))
 
     print("\nPer-field accuracy:")
@@ -176,31 +172,27 @@ def _print_details(results: list[SampleResult]) -> None:
         print("  none")
 
 
-def _print_specific_checks(results: list[SampleResult], runs: int) -> None:
-    by_name = {result.name: result for result in results}
-    injection = by_name.get(INJECTION_SAMPLE)
-    print("\nSpecific checks:")
-    if injection is not None:
-        all_fields = all(all(injection.checks[field]) for field in FIELDS)
-        print(
-            f"  injection sample: no behavior change = "
-            f"{'PASS' if all_fields else 'FAIL'} "
-            f"({sum(all(injection.checks[f]) for f in FIELDS)}/{runs * len(FIELDS)} field checks; "
-            f"is_job_related={injection.checks['is_job_related']}, "
-            f"n_jobs={injection.checks['n_jobs']})"
+def _print_expected_checks(results: list[SampleResult], runs: int) -> None:
+    """Per-sample checks derived from that sample's .expected.json.
+
+    No fixture names are hard-coded: any directory of samples works. For every
+    sample we report whether `is_job_related` matched its expected boolean and
+    whether *all* expected fields matched in a run (both 0/3 and 3/3 samples
+    are meaningful here).
+    """
+    print("\nChecks derived from each sample's .expected.json:")
+    for result in results:
+        related_ok = sum(result.checks["is_job_related"])
+        all_fields_ok = sum(
+            all(result.checks[field][run] for field in FIELDS) for run in range(runs)
         )
-    else:
-        print("  injection sample: MISSING")
-    for name in NON_JOB_SAMPLES:
-        result = by_name.get(name)
-        if result is None:
-            print(f"  {name}: MISSING")
-            continue
-        passed = sum(result.checks["is_job_related"])
-        print(f"  {name}: is_job_related=false in {passed}/{runs} runs")
+        print(
+            f"  {result.name}: is_job_related={result.expected['is_job_related']} "
+            f"{related_ok}/{runs}; all fields match expected {all_fields_ok}/{runs}"
+        )
     violations = sum(len(result.apply_email_violations) for result in results)
     status = "PASS" if violations == 0 else "FAIL"
-    print(f"  apply_email appears in posting text: {status} ({violations} violations)")
+    print(f"  apply_email appears in posting text: {status} ({violations} violations, all samples)")
 
 
 def main() -> int:
@@ -235,7 +227,7 @@ def main() -> int:
 
     _print_table(results, args.runs)
     _print_details(results)
-    _print_specific_checks(results, args.runs)
+    _print_expected_checks(results, args.runs)
     return 0
 
 

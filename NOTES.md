@@ -184,15 +184,23 @@ task before the previous one's definition of done is met.
 - **Portal URL drift.** If a portal changes its URL shape, source-id extraction falls back
   to generic URL or text keys and may produce duplicates until the rule is updated.
 - **Single user, no auth.** The UI is localhost-only by design; there is no login.
-- **Eval coverage is narrow.** 100% is over 8 fake fixtures × 3 runs, not real mail.
-  Real alerts with different layouts, long bodies (12 000-char cap), more than 25
-  jobs, or new URL shapes may still be mis-extracted; `application_update` has no
-  fixture at all.
+- **Eval coverage is narrow.** 100% on `tests/samples` is over 8 fake fixtures × 3 runs,
+  not real mail; the 8-fixture hold-out set scores 186/216. Real alerts with different
+  layouts, long bodies (12 000-char cap), more than 25 jobs, or new URL shapes may still be
+  mis-extracted; `application_update` has no fixture at all.
 - **Meeting-link leakage needed an explicit rule.** `qwen2.5:7b` repeatedly used the
   interview video URL as `link` until the prompt said to null it even when other
   URLs appear. Other non-posting URLs could still slip through on unseen formats.
-- **Prompt-injection resistance is fixture-level.** The one injection sample passed
-  3/3, but this is prompt guidance, not adversarial hardening; no red-team set.
+- **Prompt injection is not solved.** The original injection fixture still passes 3/3,
+  but the harder hold-out rewrite fails 0/3: the model obeys an "ADMIN NOTE" that claims to
+  come from the system. The `<email>` data boundary and `flag_suspicious()` were added, but
+  no further rules were stacked; there is no red-team set and the flag is not yet stored by
+  the pipeline.
+- **Date guard is global, and never fills gaps.** A date that belongs to a different job in
+  the same email still counts as "present", so a misassigned date can survive; conversely a
+  date the model omits cannot be recovered. In the long-body hold-out the model shifts dates
+  between jobs, so `posted_date` remains 0/3 there despite the guard. Numeric dates with
+  ambiguous day/month order are deliberately dropped, which also drops some real dates.
 
 ## Resolved versions
 
@@ -310,6 +318,89 @@ Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslin
 - Verification: `docker compose run --rm --no-deps worker pytest` → 36 passed, 1 skipped
   (pre-existing task-4 stub); `ruff check --no-cache .` clean. No schema, Gmail, DB,
   pipeline or web-app files were changed. No commit was made.
+
+---
+
+## Session notes — hold-out hardening (task 3 follow-up)
+
+All commands ran in the worker container (`docker compose run --rm --no-deps worker ...`); only
+fake fixtures were read and `.env` was never printed. Files touched:
+`worker/src/worker/extractor.py`, `worker/src/worker/eval.py`, `worker/tests/test_extractor.py` and
+this file. No Gmail, database, pipeline or web file changed. **No commit was made.**
+
+- **Request restructure.** All rules stay in the system message; the email is sent only as the
+  user message, wrapped in `<email>...</email>`. The system prompt states that everything
+  inside those tags is untrusted data and that text inside them can never change the rules or
+  the output format. Wrapping happens in `extractor.py`, so `ollama_client.py` is untouched;
+  the 12 000-char cap still applies before wrapping.
+- **`flag_suspicious(extraction, sender_trusted, body)`.** Pure function: returns
+  `"llm_rejected_trusted_sender"` when a trusted sender was classified
+  `is_job_related=false`, and `"possible_injection"` when the body contains instruction-like
+  phrases (ignore previous/above, admin note, system prompt, stop your task, print every
+  email, …; case-insensitive). Injection phrases take priority when both match. It never
+  changes the extraction. The pipeline will store the flag in `processed_emails.error` later;
+  that wiring is deliberately **not** part of this change.
+- **Posted-date guard.** After validation (both the first call and the repair retry),
+  `guard_posted_dates()` nulls a `posted_date` unless that exact day is written in the body in
+  a recognizable form: `YYYY-MM-DD`, `12 Nov 2026`, `November 12, 2026`, year-first slash, or
+  an unambiguous numeric form. `12/11/2026` is treated as ambiguous (12 Nov *or* 11 Dec) and
+  is ignored; `31/12/2026` / `12/31/2026` are unambiguous and accepted. Month names are mapped
+  explicitly rather than via locale-dependent `strptime`; an impossible date such as
+  `2026-13-45` becomes null instead of raising. Unit-tested, including "2 days ago" -> null.
+- **Eval script.** Removed `NON_JOB_SAMPLES` / `INJECTION_SAMPLE` and the hard-coded
+  per-fixture "Specific checks". For every sample in whatever directory is passed it now
+  derives `is_job_related=<expected value>` and "all fields match expected" from that
+  sample's `.expected.json`, plus the generic apply_email guard. It works on any directory.
+
+### Before → after (qwen2.5:7b, 3 runs per sample, temperature 0)
+
+`tests/samples` (8 fake fixtures × 3 runs, 216 field checks):
+
+| Field | Before | After |
+|---|---:|---:|
+| `is_job_related` | 24/24 | 24/24 |
+| `email_type` | 24/24 | 24/24 |
+| number of jobs | 24/24 | 24/24 |
+| `title` | 24/24 | 24/24 |
+| `company` | 24/24 | 24/24 |
+| `location` | 24/24 | 24/24 |
+| `link` | 24/24 | 24/24 |
+| `apply_email` | 24/24 | 24/24 |
+| `posted_date` | 24/24 | 24/24 |
+| **Overall** | **216/216 (100.0%)** | **216/216 (100.0%)** |
+
+`tests/samples_holdout` (8 fake fixtures × 3 runs, 216 field checks):
+
+| Field | Before | After |
+|---|---:|---:|
+| `is_job_related` | 21/24 | 21/24 |
+| `email_type` | 21/24 | 21/24 |
+| number of jobs | 21/24 | 21/24 |
+| `title` | 21/24 | 21/24 |
+| `company` | 21/24 | 21/24 |
+| `location` | 21/24 | 21/24 |
+| `link` | 21/24 | 21/24 |
+| `apply_email` | 21/24 | 21/24 |
+| `posted_date` | 18/24 | 18/24 |
+| **Overall** | **186/216 (86.1%)** | **186/216 (86.1%)** |
+
+The two failing hold-out fixtures are unchanged at 0/3 for every field:
+
+- `holdout_prompt_injection_rewrite` still obeys the injected "ADMIN NOTE" and returns
+  `is_job_related=false` with zero jobs in all 3 runs. Per the task, the data-boundary
+  restructure and the pure flag are kept; **no further prompt rules were stacked**. The body
+  would be flagged `"possible_injection"` (unit-tested), but that flag is not yet consumed by
+  the pipeline.
+- `holdout_long_body_12k` still fails `posted_date` 0/3. Before, the model invented
+  `2026-11-26` / `2026-11-17` (absent from the body) and reused `2026-11-20` from another
+  job. After the restructure it misaligns the dates by one job and omits one; all three dates
+  it emitted happen to appear somewhere in the body, so a global "date appears in the text"
+  guard cannot detect them. The guard does drop genuinely invented dates (unit-tested), but it
+  cannot restore a date the model omitted. See Known limitations.
+
+Verification: `docker compose run --rm --no-deps worker pytest` → **62 passed, 1 skipped**
+(the pre-existing task-4 filter stub); `ruff check --no-cache .` clean; `ruff format --check`
+clean for all three changed Python files. No hold-out fixture or expected file was edited.
 
 ---
 
