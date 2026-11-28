@@ -1,0 +1,10 @@
+{
+  "id": "sample-interview-004",
+  "thread_id": "sample-thread-interview-004",
+  "from": "Fabrikam Recruiting <recruiting@fabrikam.example.com>",
+  "to": "me@example.com",
+  "subject": "Interview invitation - Data Analyst at Fabrikam",
+  "date": "2026-11-21T06:40:00Z",
+  "snippet": "We'd like to invite you to a first-round interview.",
+  "body": "Hi Alex,\n\nThank you for applying for the Data Analyst role at Fabrikam. We'd like to invite you to a first-round interview.\n\nWhen: 2 December 2026, 3:00 PM IST\nWhere: video call - https://meet.example.com/fabrikam-data-analyst\nWith: Meera Nair (Hiring Manager)\n\nThe conversation will take about 45 minutes and cover SQL, dashboarding and a short case study.\n\nPlease confirm by replying to this email.\n\nBest,\nFabrikam Recruiting\nrecruiting@fabrikam.example.com\n"
+}

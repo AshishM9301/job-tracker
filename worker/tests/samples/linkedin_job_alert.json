@@ -1,0 +1,10 @@
+{
+  "id": "sample-linkedin-alert-001",
+  "thread_id": "sample-thread-linkedin-001",
+  "from": "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>",
+  "to": "me@example.com",
+  "subject": "3 new jobs for you: Data Engineer at Northwind Analytics and more",
+  "date": "2026-11-20T08:15:00Z",
+  "snippet": "Your job alert for Data Engineer has 3 new matches.",
+  "body": "Hi Alex,\n\nYour job alert for Data Engineer has 3 new matches.\n\nData Engineer\nNorthwind Analytics · Bengaluru, India\nhttps://www.linkedin.com/jobs/view/1000000001\nPosted 2 days ago\n\nSenior Python Engineer\nAcme Robotics · Remote\nhttps://www.linkedin.com/jobs/view/1000000002\nPosted 5 days ago\n\nBackend Engineer\nBlue Harbor Labs · Pune, India\nhttps://www.linkedin.com/jobs/view/1000000003\nPosted 1 week ago\n\nSee all jobs: https://www.linkedin.com/jobs/\n\nYou are receiving this email because you signed up for job alerts.\nUnsubscribe: https://www.linkedin.com/psettings/email\n"
+}

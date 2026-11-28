@@ -1,0 +1,10 @@
+{
+  "id": "sample-recruiter-003",
+  "thread_id": "sample-thread-recruiter-003",
+  "from": "Priya Sharma <priya.sharma@talentbridge.example.com>",
+  "to": "me@example.com",
+  "subject": "Platform Engineer role at Contoso Cloud",
+  "date": "2026-11-18T11:05:00Z",
+  "snippet": "I'm working with Contoso Cloud on a Platform Engineer role.",
+  "body": "Hi Alex,\n\nI'm Priya from TalentBridge. I'm working with Contoso Cloud on a Platform Engineer role (Remote, India).\n\nAbout the role: you would own their Kubernetes platform and developer tooling. The team is 12 people and reports to the VP of Engineering.\n\nIf you'd like to be considered, please send your CV to careers@contoso-cloud.example.com and mention that TalentBridge referred you.\n\nHappy to answer questions.\n\nBest,\nPriya Sharma\nSenior Recruiter, TalentBridge\npriya.sharma@talentbridge.example.com\n+91 00000 00000\n"
+}

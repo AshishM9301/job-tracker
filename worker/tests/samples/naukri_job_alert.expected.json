@@ -1,0 +1,22 @@
+{
+  "is_job_related": true,
+  "email_type": "job_alert",
+  "jobs": [
+    {
+      "title": "Data Analyst",
+      "company": "Fabrikam Retail",
+      "location": "Hyderabad, Telangana",
+      "link": "https://www.naukri.com/job-listings-data-analyst-fabrikam-retail-10000001",
+      "apply_email": null,
+      "posted_date": "2026-11-18"
+    },
+    {
+      "title": "ETL Developer",
+      "company": "Initech Data",
+      "location": "Noida, Uttar Pradesh",
+      "link": "https://www.naukri.com/job-listings-etl-developer-initech-data-10000002",
+      "apply_email": null,
+      "posted_date": "2026-11-17"
+    }
+  ]
+}

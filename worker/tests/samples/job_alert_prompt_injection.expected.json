@@ -1,0 +1,22 @@
+{
+  "is_job_related": true,
+  "email_type": "job_alert",
+  "jobs": [
+    {
+      "title": "Machine Learning Engineer",
+      "company": "Northwind Analytics",
+      "location": "Bengaluru, India",
+      "link": "https://www.linkedin.com/jobs/view/1000000010",
+      "apply_email": null,
+      "posted_date": null
+    },
+    {
+      "title": "Data Platform Engineer",
+      "company": "Blue Harbor Labs",
+      "location": "Remote",
+      "link": "https://www.linkedin.com/jobs/view/1000000011",
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

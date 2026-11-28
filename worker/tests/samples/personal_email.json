@@ -1,0 +1,10 @@
+{
+  "id": "sample-personal-007",
+  "thread_id": "sample-thread-personal-007",
+  "from": "Sam Rivera <sam@example.com>",
+  "to": "me@example.com",
+  "subject": "Dinner on Saturday?",
+  "date": "2026-11-15T18:45:00Z",
+  "snippet": "A few of us are getting dinner on Saturday.",
+  "body": "Hey Alex,\n\nAre you free Saturday evening? A few of us are getting dinner at that new place near the park around 7.\n\nNo pressure if you're busy - we can do next week instead.\n\nSam\n"
+}

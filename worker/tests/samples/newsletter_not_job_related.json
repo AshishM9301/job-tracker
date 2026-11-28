@@ -1,0 +1,10 @@
+{
+  "id": "sample-newsletter-006",
+  "thread_id": "sample-thread-newsletter-006",
+  "from": "Tech Weekly <digest@techweekly.example.com>",
+  "to": "me@example.com",
+  "subject": "Issue #142 - Postgres indexing, WASM runtimes, and a very fast CSV parser",
+  "date": "2026-11-16T07:00:00Z",
+  "snippet": "This week: partial indexes, WASM runtimes, and a Rust CSV parser.",
+  "body": "This week:\n\n1. A practical guide to partial indexes in Postgres 16.\n2. Why WASM runtimes are showing up in more backend services.\n3. Benchmarking a CSV parser written in Rust.\n\nPlus: three talks worth watching and a short conversation with the maintainers of a tracing library.\n\nRead online: https://techweekly.example.com/issues/142\nUnsubscribe: https://techweekly.example.com/unsubscribe\n"
+}

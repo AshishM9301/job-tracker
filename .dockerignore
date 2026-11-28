@@ -1,0 +1,18 @@
+# Build context guard (root). web/ and worker/ have their own .dockerignore
+# because compose builds them as separate contexts.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+secrets
+credentials.json
+token.json
+**/node_modules
+**/.next
+**/__pycache__
+**/.venv
+**/.pytest_cache
+**/.ruff_cache
+worker/tests
+*.md

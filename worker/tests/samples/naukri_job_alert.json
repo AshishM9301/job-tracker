@@ -1,0 +1,10 @@
+{
+  "id": "sample-naukri-alert-002",
+  "thread_id": "sample-thread-naukri-002",
+  "from": "Naukri Alerts <alerts@naukri.com>",
+  "to": "me@example.com",
+  "subject": "2 new jobs matching your profile",
+  "date": "2026-11-19T04:30:00Z",
+  "snippet": "Data Analyst at Fabrikam Retail and 1 more",
+  "body": "Hi Alex,\n\n2 new jobs matching your profile on Naukri.\n\nData Analyst\nFabrikam Retail\nHyderabad, Telangana\nPosted on: 2026-11-18\nhttps://www.naukri.com/job-listings-data-analyst-fabrikam-retail-10000001\n\nETL Developer\nInitech Data\nNoida, Uttar Pradesh\nPosted on: 2026-11-17\nhttps://www.naukri.com/job-listings-etl-developer-initech-data-10000002\n\nApply on Naukri or contact the recruiter through the portal.\n\nUnsubscribe from alerts: https://www.naukri.com/unsubscribe\n"
+}

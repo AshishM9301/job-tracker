@@ -1,0 +1,30 @@
+{
+  "is_job_related": true,
+  "email_type": "job_alert",
+  "jobs": [
+    {
+      "title": "Data Engineer",
+      "company": "Northwind Analytics",
+      "location": "Bengaluru, India",
+      "link": "https://www.linkedin.com/jobs/view/1000000001",
+      "apply_email": null,
+      "posted_date": null
+    },
+    {
+      "title": "Senior Python Engineer",
+      "company": "Acme Robotics",
+      "location": "Remote",
+      "link": "https://www.linkedin.com/jobs/view/1000000002",
+      "apply_email": null,
+      "posted_date": null
+    },
+    {
+      "title": "Backend Engineer",
+      "company": "Blue Harbor Labs",
+      "location": "Pune, India",
+      "link": "https://www.linkedin.com/jobs/view/1000000003",
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

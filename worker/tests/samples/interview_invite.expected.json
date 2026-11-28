@@ -1,0 +1,14 @@
+{
+  "is_job_related": true,
+  "email_type": "interview_invite",
+  "jobs": [
+    {
+      "title": "Data Analyst",
+      "company": "Fabrikam",
+      "location": null,
+      "link": null,
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

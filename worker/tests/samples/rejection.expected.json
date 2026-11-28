@@ -1,0 +1,14 @@
+{
+  "is_job_related": true,
+  "email_type": "rejection",
+  "jobs": [
+    {
+      "title": "Site Reliability Engineer",
+      "company": "Initech",
+      "location": null,
+      "link": null,
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "is_job_related": true,
+  "email_type": "recruiter_message",
+  "jobs": [
+    {
+      "title": "Platform Engineer",
+      "company": "Contoso Cloud",
+      "location": "Remote, India",
+      "link": null,
+      "apply_email": "careers@contoso-cloud.example.com",
+      "posted_date": null
+    }
+  ]
+}

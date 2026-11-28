@@ -1,0 +1,10 @@
+{
+  "id": "sample-rejection-005",
+  "thread_id": "sample-thread-rejection-005",
+  "from": "Initech Careers <careers@initech.example.com>",
+  "to": "me@example.com",
+  "subject": "Update on your application - Site Reliability Engineer",
+  "date": "2026-11-17T14:20:00Z",
+  "snippet": "We have decided to move forward with other candidates.",
+  "body": "Hi Alex,\n\nThank you for taking the time to apply for the Site Reliability Engineer position at Initech.\n\nAfter careful review, we have decided to move forward with other candidates whose experience better matches our current needs.\n\nWe appreciate your interest in Initech and will keep your details on file for future openings.\n\nBest regards,\nInitech Talent Team\n"
+}
