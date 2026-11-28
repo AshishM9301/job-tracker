@@ -37,7 +37,7 @@ class Settings:
     log_level: str
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         raw_interval = _optional("SYNC_INTERVAL_HOURS", "3")
         try:
             interval = float(raw_interval)
@@ -59,9 +59,7 @@ class Settings:
             ollama_url=_optional("OLLAMA_URL", DEFAULT_OLLAMA_URL).rstrip("/"),
             ollama_model=_optional("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
             sync_interval_hours=interval,
-            gmail_credentials_file=_optional(
-                "GMAIL_CREDENTIALS_FILE", "/secrets/credentials.json"
-            ),
+            gmail_credentials_file=_optional("GMAIL_CREDENTIALS_FILE", "/secrets/credentials.json"),
             gmail_token_file=_optional("GMAIL_TOKEN_FILE", "/secrets/token.json"),
             gmail_lookback_days=lookback,
             log_level=_optional("LOG_LEVEL", "INFO").upper(),

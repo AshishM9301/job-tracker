@@ -10,11 +10,17 @@ WORKDIR /app
 
 RUN useradd --create-home --uid 10001 worker
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Dev requirements include pytest and ruff so the task-3 checks can run inside
+# the worker image: docker compose run --rm --no-deps worker pytest
+COPY requirements.txt requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
 
 # Package lives at /app/worker so `python -m worker` resolves without installing.
+ENV PYTHONPATH=/app \
+    PYTEST_ADDOPTS="-p no:cacheprovider"
 COPY src/worker ./worker
+COPY pyproject.toml ./
+COPY tests ./tests
 
 USER worker
 

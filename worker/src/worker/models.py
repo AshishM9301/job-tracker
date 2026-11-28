@@ -36,7 +36,8 @@ class Extraction(BaseModel):
 
     is_job_related: bool
     email_type: EmailType
-    jobs: list[ExtractedJob] = Field(default_factory=list, max_length=25)
+    # No default: SPEC §6.1 requires `jobs` in the generated schema.
+    jobs: list[ExtractedJob] = Field(max_length=25)
 
 
 def extraction_json_schema() -> dict[str, object]:

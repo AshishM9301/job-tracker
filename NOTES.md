@@ -2,12 +2,13 @@
 
 ## Current status
 
-**Tasks 1 and 2 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1, 2 and 3 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the placeholder pages and a working
-tRPC `meta.health`/`meta.enums`. The worker image builds but the worker container is not
-started; all business procedures remain `NOT_IMPLEMENTED` stubs.
+tRPC `meta.health`/`meta.enums`. The extractor (Ollama client + strict validation) is
+implemented and covered by offline tests; the worker pipeline, scheduler and Gmail code
+remain stubs.
 
-Next action: **Task 3 — extractor module (Ollama + schema validation) with tests on samples.**
+Next action: **Task 4 — gmail_client + filter + worker pipeline writing to Postgres.**
 
 ---
 
@@ -48,7 +49,7 @@ task before the previous one's definition of done is met.
   `/api/trpc/meta.health` returns `{status:"ok"}`, and no procedure contains business
   logic yet beyond `meta.health`.
 
-### [ ] 3. extractor module (Ollama + schema validation) with tests on samples
+### [x] 3. extractor module (Ollama + schema validation) with tests on samples
 
 - **Inputs:** `worker/src/worker/models.py`, `ollama_client.py`, `extractor.py`,
   `worker/tests/samples/*.json` + `*.expected.json`.
@@ -203,8 +204,53 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 | typescript | 5.9.3 | `web/package-lock.json` |
 
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
-`eslint-config-next` 15.5.29. Python versions remain the planning placeholders in
-`worker/requirements.txt` (not touched; task 3 handles the lock file).
+`eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
+`worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 3 (extractor)
+
+- **Implemented** `worker/src/worker/ollama_client.py` (httpx, `check()` with a 5s timeout,
+  `chat_json()` with connect 5s / read 120s, `format=<schema>`, `temperature=0`,
+  `stream=false`, no body logging) and `worker/src/worker/extractor.py` (system prompt from
+  SPEC §6.2, 12 000-char body cap, one repair retry, strict validation).
+- **Exception naming decision:** the user-facing classes are `InvalidExtractionError`
+  (invalid output after the single repair retry) and `TransientExtractionError`
+  (connect/read timeout, other transport errors, HTTP 5xx). `ExtractionFailed` is kept as
+  an alias of `InvalidExtractionError` so the wording in SPEC/NOTES still resolves.
+  The repair prompt carries only field path + reason; it never carries the raw response
+  or any email text.
+- **Schema decision:** `models.py` had `jobs` with a default, which made
+  `model_json_schema()` omit it from `required`. Removed the default so the generated
+  schema matches SPEC §6.1 exactly; `jobs` is now always required.
+- **Test infrastructure decision:** to make the required command
+  `docker compose run --rm --no-deps worker pytest` work, the worker image now installs
+  `requirements-dev.txt` (pytest + ruff), copies `pyproject.toml`/`tests`, sets
+  `PYTHONPATH=/app`, and disables pytest's cache provider (non-root cannot write `/app`).
+  `worker/.dockerignore` no longer excludes `tests`.
+- **Tests:** all 8 fake samples replay their `.expected.json` through `httpx.MockTransport`
+  and round-trip; repair success/failure, invalid JSON, connection error, timeout, 5xx,
+  missing model, `:latest` name matching, timeouts, body truncation and log hygiene are
+  covered. No network or real Ollama is used by the test suite.
+- **Verification:** `pytest` in the container: **36 passed, 1 skipped** (the task-4 filter
+  stub). `ruff check --no-cache .` passes; `ruff format --check` passes for all task-3
+  files (two untouched files, `tests/test_filter.py` and `worker/run.py`, still have
+  pre-existing formatting differences and were left alone).
+- **Minor cleanup:** removed quotes from the `Settings.from_env` return annotation and
+  reformatted one line in `config.py` so ruff is clean.
+- **Live Ollama run (optional, informational):** no model was reachable at first, so the
+  live run was initially skipped. After Ollama became available, one manual run on
+  `linkedin_job_alert` was executed from the worker container at
+  `http://host.docker.internal:11434`. **Model tested: `qwen3-coder-32k:latest`** (the
+  configured `qwen2.5:7b` is not pulled; `check()` for the configured model would fail).
+  Output: `is_job_related=true`, `email_type=job_alert`, all 3 jobs with correct titles,
+  companies and links, but all three `location` fields were `null` instead of
+  `"Bengaluru, India"`, `"Remote"`, `"Pune, India"`. No repair was needed — the output was
+  valid. **MATCH: false.** This is a model-quality limitation of that small model, not a
+  schema failure; generate the expected values with the configured model before relying on
+  live output. To use the configured model on the host: `ollama pull qwen2.5:7b`, then
+  confirm `curl http://localhost:11434/api/tags` from the host and the container.
 
 ---
 
