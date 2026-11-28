@@ -503,6 +503,7 @@ Each entry: decision → why.
 23. **Relative dates are dropped, never computed.** "Posted 2 days ago" → `null`; the email's `Date` header is not a reliable posting date and computing one silently invents data.
 24. **`attempts` lives on `processed_emails`, not in a separate table.** One row per message keeps the ledger single-key and idempotent; the 3-attempt cap is enforced in the query (`status = 'failed' AND attempts < 3`). The retry pass is capped at 100 ids per run so a failure backlog cannot starve new mail. No cleanup job is needed in v1.
 25. **Link unique violations use a savepoint + update-by-link fallback.** `ON CONFLICT (dedupe_key)` cannot cover a second unique index, and catching the violation inside the same transaction requires `ROLLBACK TO SAVEPOINT`. The fallback applies the same fill-empty-only rule, so a duplicate URL can never fail an email.
+26. **Compose derives the container-facing `DATABASE_URL` from `POSTGRES_*`.** The literal `DATABASE_URL` in `.env` can drift from `POSTGRES_PASSWORD` (this happened at scaffold time, causing `migrate` to fail authentication), and it cannot be corrected without editing that gitignored file. Building `postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}` in `docker-compose.yml` makes the DB password a single source of truth for containers. Consequence: the password must not contain URL-reserved characters (`@ : / ? # %`), since Compose cannot URL-encode it; this is documented in `.env.example`. The `.env` value remains for host-side tooling only.
 
 ---
 

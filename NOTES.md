@@ -2,11 +2,12 @@
 
 ## Current status
 
-**Planning complete.** Repository contains the specification, folder skeleton, Docker
-definitions and fake test fixtures. No application logic is implemented, no migrations
-have been generated, and the stack has not been run.
+**Tasks 1 and 2 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+the initial migration and exits 0, `web` serves the placeholder pages and a working
+tRPC `meta.health`/`meta.enums`. The worker image builds but the worker container is not
+started; all business procedures remain `NOT_IMPLEMENTED` stubs.
 
-Next action: **Task 1 — compose + db + migrate working end to end.**
+Next action: **Task 3 — extractor module (Ollama + schema validation) with tests on samples.**
 
 ---
 
@@ -15,7 +16,7 @@ Next action: **Task 1 — compose + db + migrate working end to end.**
 Work strictly in this order. Each task is sized for one short session. Do not start a
 task before the previous one's definition of done is met.
 
-### [ ] 1. compose + db + migrate working end to end
+### [x] 1. compose + db + migrate working end to end
 
 - **Inputs:** `docker-compose.yml`, `.env.example`, `web/Dockerfile` (target `migrate`),
   `web/drizzle.config.ts`, `web/src/server/db/schema.ts`, `web/drizzle/` (empty).
@@ -32,7 +33,7 @@ task before the previous one's definition of done is met.
   `job_status` / `processed_email_status` all exist, `docker compose down -v && up` is
   repeatable, and `db` is not reachable from the host.
 
-### [ ] 2. Drizzle schema + Next.js skeleton + tRPC wiring
+### [x] 2. Drizzle schema + Next.js skeleton + tRPC wiring
 
 - **Inputs:** task 1, `web/src/server/db/schema.ts`, `web/src/server/trpc/*`,
   `web/src/app/*`.
@@ -185,12 +186,62 @@ task before the previous one's definition of done is met.
 
 ## Resolved versions
 
-Empty for now. Populate from the lockfiles (`web/package-lock.json` and the Python lock)
-at scaffold time; never copy versions from memory into docs or config.
+Resolved by `npm install` in `web/` on 2026-11-28; verified with `npm ls --depth=0` and
+recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 
 | Component | Resolved version | Source |
 |---|---|---|
-| _(none yet)_ | | |
+| next | 15.5.29 | `web/package-lock.json` |
+| react | 19.3.1 | `web/package-lock.json` |
+| @trpc/client | 11.28.5 | `web/package-lock.json` |
+| @trpc/react-query | 11.28.5 | `web/package-lock.json` |
+| @trpc/server | 11.28.5 | `web/package-lock.json` |
+| zod | 4.6.7 | `web/package-lock.json` |
+| drizzle-orm | 0.38.4 | `web/package-lock.json` |
+| drizzle-kit | 0.30.6 | `web/package-lock.json` |
+| tailwindcss | 4.3.5 | `web/package-lock.json` |
+| typescript | 5.9.3 | `web/package-lock.json` |
+
+Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
+`eslint-config-next` 15.5.29. Python versions remain the planning placeholders in
+`worker/requirements.txt` (not touched; task 3 handles the lock file).
+
+---
+
+## Session notes — tasks 1 and 2
+
+- **`.env` was left untouched.** Its `DATABASE_URL` still had the example `change-me`
+  password while `POSTGRES_PASSWORD` had been changed, so `migrate` failed with
+  `28P01`. Fixed in `docker-compose.yml` by deriving the container URL from `POSTGRES_*`
+  (SPEC decision 26). A URL-reserved character in the password would now break that
+  derivation; `.env.example` documents the constraint. Host-side `drizzle-kit` still
+  needs `DATABASE_URL` with `localhost` and a temporarily published port.
+- Migration `0000_boring_ultimates.sql` was generated **offline** with a dummy
+  `DATABASE_URL`; `drizzle-kit generate` never contacted the database. It was applied
+  only by the `migrate` service.
+- `npm run typecheck`, `npm run lint` and `npm run build` pass locally; `next build`
+  (which includes lint + type checking) also passed in the Docker builder stage.
+  `next lint` prints a Next-16 deprecation warning but works on 15.5.
+- Added `web/.eslintrc.json` + `lint` script (task 2); changed nav `<a>` to `<Link>`
+  to satisfy `next/core-web-vitals`.
+- Pages are placeholders and only `meta.health`/`meta.enums` have bodies; jobs and
+  emails routers throw `NOT_IMPLEMENTED`. Worker image was built but never started;
+  no Gmail or Ollama code was changed.
+- Host ports 3000 and 5432 were occupied by a separate `gap-finder` compose project.
+  With approval, its `gap-finder-web-1` and `gap-finder-postgres-1` were stopped for
+  verification. `gap-finder-postgres-1` was restarted afterwards. `gap-finder-web-1`
+  cannot be restarted while this project's `web` holds 127.0.0.1:3000 — only one can
+  run at a time. To give the port back: `docker compose stop web` then
+  `docker start gap-finder-web-1`. The 5432 host-port check was made while the other
+  project's postgres was stopped; with it running again 5432 is reachable, but from
+  that unrelated container, not from `job-tracker-db-1`.
+- Verification evidence: migrate `Exited (0)`; `jobs`, `status_history`,
+  `processed_emails` plus both enums present with `attempts` and both unique indexes;
+  `GET /` and both meta procedures returned 200; `Test-NetConnection 127.0.0.1 -Port 5432`
+  returned `TcpTestSucceeded: False`; redis appears only with `--profile queue`.
+- Repeatability verified: `docker compose down -v && docker compose up -d db migrate web`
+  recreated a fresh volume, `migrate` exited 0 again, all three tables were recreated and
+  health still returned 200.
 
 ---
 

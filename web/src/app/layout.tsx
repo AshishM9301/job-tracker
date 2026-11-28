@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import type { ReactNode } from "react";
 
 import { Providers } from "./providers";
@@ -18,15 +19,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <header className="mb-8 flex items-center gap-6 border-b border-neutral-200 pb-4 dark:border-neutral-800">
               <span className="font-semibold tracking-tight">Job Tracker</span>
               <nav className="flex gap-4 text-sm text-neutral-600 dark:text-neutral-400">
-                <a href="/" className="hover:underline">
+                <Link href="/" className="hover:underline">
                   Jobs
-                </a>
-                <a href="/board" className="hover:underline">
+                </Link>
+                <Link href="/board" className="hover:underline">
                   Board
-                </a>
-                <a href="/emails" className="hover:underline">
+                </Link>
+                <Link href="/emails" className="hover:underline">
                   Sync
-                </a>
+                </Link>
               </nav>
             </header>
             <main>{children}</main>
