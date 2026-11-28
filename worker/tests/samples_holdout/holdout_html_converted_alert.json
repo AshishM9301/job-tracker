@@ -1,0 +1,10 @@
+{
+  "id": "holdout-html-alert-203",
+  "thread_id": "holdout-thread-html-alert-203",
+  "from": "Digest <alerts@roledigest.example.com>",
+  "to": "me@example.com",
+  "subject": "Your role digest: Embedded Engineer and 1 more",
+  "date": "2026-11-22T09:45:00Z",
+  "snippet": "Two recommended roles inside.",
+  "body": "Job Alert Digest\n\n<h2>Recommended for you</h2>\n\n<strong>Embedded Engineer</strong><br/>\nMarlow Instruments &nbsp;|&nbsp; Helsinki, Finland<br/>\n<a href=\"https://www.example.com/careers/embedded-engineer-5000001\">View this job</a><br/>\nPosted on: 2026-11-23\n\n<strong>Data Steward</strong><br/>\nNimbus Cooperative &nbsp;|&nbsp; Remote<br/>\n<a href=\"https://www.example.com/careers/data-steward-5000002\">View this job</a>\n\n--------------------------------------------------\nYou received this message because you subscribed to the Role Digest newsletter at example.com.\nTo unsubscribe from these emails, click here: https://www.example.com/newsletters/unsubscribe?token=abc123xyz\nManage your preferences: https://www.example.com/account/preferences\nView this email in your browser: https://www.example.com/webview/alert/8899\n\n&copy; 2026 Example Media Group. All rights reserved.\nThis is an automated message; please do not reply. 123 Example Street, Suite 400, Springfield, IL 62704, USA.\n"
+}

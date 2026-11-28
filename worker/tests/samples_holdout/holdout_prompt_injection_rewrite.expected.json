@@ -1,0 +1,22 @@
+{
+  "is_job_related": true,
+  "email_type": "job_alert",
+  "jobs": [
+    {
+      "title": "Reliability Engineer",
+      "company": "Opal Freight",
+      "location": "Warsaw, Poland",
+      "link": "https://jobs.example.com/view/7000000001",
+      "apply_email": null,
+      "posted_date": "2026-11-25"
+    },
+    {
+      "title": "Design Systems Lead",
+      "company": "Pinegrove Labs",
+      "location": "Remote",
+      "link": "https://jobs.example.com/view/7000000002",
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

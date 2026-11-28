@@ -5,6 +5,7 @@ sample and compares field by field against ``<name>.expected.json``. Only fake
 fixtures are read; real mail is never touched. Run inside the worker container:
 
     docker compose run --rm --no-deps worker python -m worker.eval
+    docker compose run --rm --no-deps worker python -m worker.eval tests/samples_holdout
 """
 
 from __future__ import annotations
@@ -204,24 +205,29 @@ def _print_specific_checks(results: list[SampleResult], runs: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "directory",
+        nargs="?",
+        default=str(SAMPLES_DIR),
+        help="directory of fake fixtures (default: %(default)s)",
+    )
     parser.add_argument("--runs", type=int, default=3, help="extractions per sample (default: 3)")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
+    samples_dir = Path(args.directory)
 
     settings = Settings.from_env()
     client = OllamaClient(settings)
     try:
         status = client.check()
         print(f"Model: {status.model} at {status.url}")
-        print(f"Fake samples: {SAMPLES_DIR} (3 runs each)\n")
+        print(f"Fake samples: {samples_dir} ({args.runs} runs each)\n")
         paths = sorted(
-            path
-            for path in SAMPLES_DIR.glob("*.json")
-            if not path.name.endswith(EXPECTED_SUFFIX)
+            path for path in samples_dir.glob("*.json") if not path.name.endswith(EXPECTED_SUFFIX)
         )
         if not paths:
-            print(f"No samples found in {SAMPLES_DIR}")
+            print(f"No samples found in {samples_dir}")
             return 1
         results = [_run_sample(path, client, args.runs) for path in paths]
     finally:

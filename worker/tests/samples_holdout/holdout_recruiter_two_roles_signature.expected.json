@@ -1,0 +1,22 @@
+{
+  "is_job_related": true,
+  "email_type": "recruiter_message",
+  "jobs": [
+    {
+      "title": "Senior Systems Engineer",
+      "company": "Cedarline Systems",
+      "location": "Remote, India",
+      "link": null,
+      "apply_email": null,
+      "posted_date": null
+    },
+    {
+      "title": "Engineering Manager",
+      "company": "Cedarline Systems",
+      "location": "Bengaluru, India",
+      "link": null,
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}

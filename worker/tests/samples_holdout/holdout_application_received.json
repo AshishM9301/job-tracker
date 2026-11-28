@@ -1,0 +1,10 @@
+{
+  "id": "holdout-application-101",
+  "thread_id": "holdout-thread-application-101",
+  "from": "Hiring Desk <hiring@lumenworks.example.com>",
+  "to": "me@example.com",
+  "subject": "We received your application - Support Engineer",
+  "date": "2026-11-24T05:12:00Z",
+  "snippet": "Your application for the Support Engineer role is in.",
+  "body": "Hi Alex,\n\nYour application was received for the Support Engineer role at Lumen Works.\n\nWe have forwarded it to the hiring team and will be in touch about next steps. No action is needed from you right now.\n\nThank you for your interest in joining Lumen Works.\n\nLumen Works Hiring Desk\nhiring@lumenworks.example.com\n"
+}

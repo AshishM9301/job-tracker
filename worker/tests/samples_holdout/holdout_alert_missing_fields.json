@@ -1,0 +1,10 @@
+{
+  "id": "holdout-missing-fields-202",
+  "thread_id": "holdout-thread-missing-fields-202",
+  "from": "Alerts <matches@jobmatch.example.com>",
+  "to": "me@example.com",
+  "subject": "3 matches from your saved search",
+  "date": "2026-11-23T06:20:00Z",
+  "snippet": "Three new roles matched your search.",
+  "body": "Hi Alex,\n\n3 new roles matched your saved search.\n\nCloud Engineer\nIvy Peak Systems - Denver, Colorado\nhttps://careers.example.com/roles/4000000001\nPosted 3 days ago\n\nQA Analyst\nJuniper Loop\nhttps://careers.example.com/roles/4000000002\nPosted 1 week ago\n\nData Curator\nKestrel Data - Remote\nNo direct link is available for this posting. Apply from your dashboard.\nPosted 2 days ago\n\nManage your alerts: https://careers.example.com/alerts\nUnsubscribe: https://careers.example.com/unsubscribe\n"
+}

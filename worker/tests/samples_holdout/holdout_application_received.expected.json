@@ -1,0 +1,14 @@
+{
+  "is_job_related": true,
+  "email_type": "application_update",
+  "jobs": [
+    {
+      "title": "Support Engineer",
+      "company": "Lumen Works",
+      "location": null,
+      "link": null,
+      "apply_email": null,
+      "posted_date": null
+    }
+  ]
+}
