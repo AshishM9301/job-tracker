@@ -2,14 +2,16 @@
 
 ## Current status
 
-**Tasks 1–4 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
-the initial migration and exits 0, `web` serves the placeholder pages and a working
-tRPC `meta.health`/`meta.enums`. The extractor, Gmail client, cheap filter, link
-normalization and worker pipeline are implemented and covered by offline and opt-in
-DB tests. The scheduler remains a task-7 stub; live Gmail access is still pending
-owner action.
+**Tasks 1–5 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+the initial migration and exits 0, `web` serves the working `/` jobs table plus
+placeholder detail/board/sync pages and a working tRPC `meta.health`/`meta.enums`.
+`jobs.list`, `jobs.stats` and `jobs.exportCsv` are implemented over real Postgres
+data with server-side filters, keyset pagination and filtered CSV download. The
+extractor, Gmail client, cheap filter, link normalization and worker pipeline are
+implemented and covered by offline and opt-in DB tests. The scheduler remains a
+task-7 stub; live Gmail access is still pending owner action.
 
-Next action: **Task 5 — dashboard table view + filters.**
+Next action: **Task 6 — kanban + status history + job detail.**
 
 ---
 
@@ -103,7 +105,7 @@ task before the previous one's definition of done is met.
   existing row instead of failing the email; normalization tests cover LinkedIn, Indeed,
   Naukri, generic URLs and no-link rows; logs contain only IDs and counts.
 
-### [ ] 5. dashboard: table view + filters
+### [x] 5. dashboard: table view + filters
 
 - **Inputs:** task 2, task 4 (normalized links and dedupe), `jobs.list`, `jobs.stats`,
   `jobs.exportCsv` contracts.
@@ -137,6 +139,10 @@ task before the previous one's definition of done is met.
 - **Done when:** the worker runs a batch on start and again after the interval (test with
   `SYNC_INTERVAL_HOURS=0.25`), restarts cleanly, and the exported CSV opens in a
   spreadsheet with the same row count as the filtered table.
+- **Task 5 overlap resolved:** `jobs.exportCsv` is already implemented in task 5 as a
+  thin reuse of the shared filter builder (RFC 4180 escaping, 5,000-row guard,
+  filtered rows, UTC filename). Task 7 only adds scheduling and re-verifies the export;
+  the scheduler itself is untouched here.
 
 ### [ ] 8. security and code review
 
@@ -220,10 +226,91 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 | drizzle-kit | 0.30.6 | `web/package-lock.json` |
 | tailwindcss | 4.3.5 | `web/package-lock.json` |
 | typescript | 5.9.3 | `web/package-lock.json` |
+| vitest | 5.1.2 | `web/package-lock.json` (resolved 2026-11-29) |
 
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 5 (dashboard table + filters)
+
+All web commands ran in containers. Port 3000 was held by this project's own
+`job-tracker-web-1`, so no `WEB_PORT` change was needed; no unrelated container was
+stopped. `.env` was never read or printed, `secrets/` was untouched, the compose
+web binding stayed `127.0.0.1:${WEB_PORT:-3000}:3000`, and nothing was committed.
+
+**Files touched**
+
+- Created: `web/src/server/jobs/{filters,cursor,csv,queries}.ts`,
+  `web/src/lib/job-list-params.ts`,
+  `web/src/components/jobs/{JobStatusBadge,FilterBar,JobsTable,Pagination,JobsView}.tsx`,
+  `web/src/server/jobs/{cursor,csv}.test.ts`,
+  `web/src/lib/job-list-params.test.ts`, `web/vitest.config.ts`.
+- Edited: `web/src/server/trpc/routers/jobs.ts` (list/stats/exportCsv only),
+  `web/src/app/page.tsx`, `web/package.json`, `web/package-lock.json`, this file.
+- Temporary (created, run, deleted): `web/scripts/seed-task5.sql`,
+  `web/scripts/verify-task5.mjs`.
+- Untouched: `contracts.ts`, `trpc.ts`, `root.ts`, `schema.ts`, `drizzle/`,
+  `layout.tsx`, `globals.css`, `docker-compose.yml`, `web/Dockerfile`,
+  `next.config.ts`, all worker files, `/board`, `/jobs/[id]`, `/emails`, and all
+  task-6/7 procedures (still `NOT_IMPLEMENTED`).
+
+**Decisions**
+
+- **Date range on `created_at`, not `posted_date`.** Worker rows keep `posted_date`
+  NULL (SPEC decision 27), so a posting-date range would always be empty. The UI
+  labels the inputs “Added from” / “Added to”. `from` is inclusive UTC midnight;
+  `to` is `< (to + 1 day)` UTC midnight. An inverted range returns zero rows, not
+  an error; impossible dates such as `2026-02-31` are `BAD_REQUEST`.
+- **Cursor precision.** `created_at` cursors are selected with
+  `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')` and
+  compared as `::timestamptz`, preserving Postgres microseconds. No JS `Date`
+  builds a cursor. `posted_date` uses `NULLS LAST` in both directions and its
+  predicate falls through to the NULL tail.
+- **CSV implemented here.** `jobs.exportCsv` reuses `buildJobsWhere` so its rows
+  match the filtered table; 5,001 rows fetched, >5,000 throws `BAD_REQUEST`.
+  Task 7 keeps only scheduling + re-verification (noted under task 7).
+- **Stats are global.** `jobs.stats` has no filter input and zero-fills all seven
+  statuses; the UI shows it as a total, never as filtered counts.
+- **`posted_date` is unused in the UI.** The API supports the sort because the
+  contract requires it and the smoke test seeds two dates; no posting date is
+  invented or displayed.
+- **Previous-page stack is ephemeral.** It lives in component state; after a
+  reload “Previous” may be disabled even though the `cursor` in the URL still
+  reproduces the current page.
+- **Company filter is single-valued in the UI.** The contract accepts an array;
+  the company input applies one exact-match value via Enter/blur as `[value]`.
+- **Links are rendered/exported exactly as stored.** No URL reconstruction or
+  `utm_*`/`trk` stripping in TypeScript; the table and CSV show `jobs.link`.
+
+**Verification**
+
+| Command | Result |
+|---|---|
+| `docker build --target builder -t job-tracker-web-builder ./web` | build passed (also ran `next build`) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass (Next 16 deprecation warning for `next lint` only) |
+| `docker run --rm job-tracker-web-builder npm test` | 20 passed (3 files: cursor 6, csv 7, params 7) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass after final edit |
+| `docker compose build web` + `docker compose up -d db migrate web` | migrate `Exited (0)`, web running |
+| `docker run --rm --network job-tracker_internal … node /scripts/verify-task5.mjs` | 27 passed, 0 failed |
+| prefix-scoped seed / cleanup SQL | 7 inserted; `DELETE 7`; 0 remaining (twice) |
+| Manual browser check at `http://127.0.0.1:3000/` | 7 rows + all badges; debounced `q=Acme` → 3 rows and reload-safe URL; status/source/company/date/sort URLs; limit-2 Next/Previous (reload keeps page, Previous disabled after reload as designed); invalid cursor error + “Back to first page”; filtered empty state; `from > to` hint; CSV download `jobs-<UTC date>.csv` with header + 3 quoted rows and no tracking params; 0 console errors |
+
+The smoke script's filter cases assert row **membership**; only the default sort,
+title/status sorts and pagination assert an exact order, matching §7.2's wording.
+The 5,000-row export guard was code-reviewed, not exercised with 5,001 rows.
+
+**Limitations / deviations**
+
+- `vitest run` prints a non-fatal Vite warning: the `.ts` config uses ESM syntax
+  under `configLoader: 'native'`. Tests pass; no package `type` change was made
+  because that is outside the task's scope.
+- No `jobs.byId`/status mutation was implemented, so table titles link to the
+  existing task-6 placeholder page as allowed.
+- Temporary SQL/JS smoke files were deleted; no commit was made.
 
 ---
 

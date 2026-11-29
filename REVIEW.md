@@ -1,77 +1,76 @@
-# Task 4 Review
+# Task 5 Review
 
-Scope: uncommitted task-4 changes vs SPEC.md at HEAD d96db91. Read-only; tests
-were not run (pytest/docker prohibited), so NOTES.md's pass counts are unverified.
+Scope: uncommitted task-5 changes since b6640f0. Read-only; tests, typecheck,
+lint and build were not run, so NOTES.md's verification table is unverified.
 
 ## BLOCKER
 
-1. **No commit: all DB writes are rolled back.** `worker/src/worker/db.py`
-   `JobStore.conn` (92-96) uses psycopg's default `autocommit=False`;
-   `close()` (98-101) calls `conn.close()`, which rolls back the open
-   transaction. `pipeline.run_batch` runs `list_retryable_failed_ids` (128)
-   and `is_processed` (139) before any write, so the implicit transaction is
-   already open and each `with store.transaction()` (pipeline.py 91-93) is
-   only a SAVEPOINT. Jobs, status_history, processed_emails and attempts
-   increments are never persisted in production (SPEC §7.2 step 6, §5.1).
-   Fix: connect with `autocommit=True` so `with conn.transaction()` is a real
-   per-email transaction and single ledger statements commit, or commit
-   explicitly after each `_process_one` outcome. Do not commit in `close()`;
-   it must roll back on abort.
-
-2. **DB tests mask the missing commit.** `worker/tests/test_db.py`
-   `test_double_run_inserts_one_job_and_one_history_row` (248-266) and
-   `test_invalid_extraction_three_times_then_permanent` (269-282) reuse one
-   `JobStore`/connection and read through the same uncommitted transaction;
-   the fixture commits only cleanup (63). They pass with zero durable rows.
-   Fix: `store.close()`, open a fresh `JobStore`, and assert from the new
-   connection between runs; add a regression test that closes after
-   `run_batch` and still sees the job and ledger rows.
+1. **Stale `nextCursor` can skip rows.** `web/src/components/jobs/JobsView.tsx`
+   takes `nextCursor` from `listQuery.data` (66) while `keepPreviousData` (61)
+   still returns the previous query's page after a filter/sort/limit change.
+   `handleNext` (134-138) sends the new filters with the old cursor;
+   `decodeCursor` validates the cursor's schema and sort/dir (cursor.ts
+   136-151) but cannot know the filters changed, so the server applies the new
+   WHERE after an old-result boundary and silently skips rows (task-5 §5.3).
+   Fix: expose `nextCursor` only when `!listQuery.isPlaceholderData`, and
+   disable Next/Previous while fetching.
 
 ## SHOULD FIX
 
-3. **Attachment bodies can replace the email body.**
-   `worker/src/worker/gmail_client.py` `_walk_parts` (91-105) skips an
-   attachment's own body but still recurses into its children (103). A
-   `message/rfc822` attachment's nested `text/plain` has no filename, so it
-   is appended to `plain` and can win `plain[0]` (253). Fix: stop descending
-   when `part.get("filename")` is set or the mime is `message/rfc822`; add a
-   test with an attached `.eml` before the real body.
+2. **Cursor values are shape-validated only.** `web/src/server/jobs/cursor.ts`
+   `timestampValue`/`dateValue` (26-27) accept impossible values such as
+   `2026-13-40T25:61:61.000000Z` or `2026-02-31`; `valueExpression` (76-88)
+   casts them in Postgres, yielding 500 instead of BAD_REQUEST. The
+   `company`/`title` values (30-36) are not lowercased, so an edited cursor can
+   compare mixed case against `lower(column)` and return wrong pages. Fix:
+   validate real calendar/timestamp values (or map cast errors to
+   BAD_REQUEST) and normalize/reject non-lowercase company/title values.
 
-4. **Gmail auth failures are untested.** `_build_service` (138-175) handles
-   unreadable/invalid token, failed refresh and invalid credentials, but
-   `worker/tests/test_gmail_client.py` only injects a fake service. These are
-   the startup errors SPEC §8 requires. Fix: monkeypatch
-   `Credentials.from_authorized_user_file` and `build`, assert
-   `GmailAuthError`, and assert the message never contains token contents.
+3. **Pagination predicates are not behavior-tested.** `cursor.test.ts` 105-114
+   only asserts `keysetPredicate(...)` is defined; the SQL, the `posted_date`
+   NULL tail and the id tiebreaker are untested. NOTES.md (298, 302-303) says
+   the temporary smoke script checked pagination, but the script is deleted and
+   the claim is unverified. Fix: re-run a documented smoke check or add a test
+   that asserts each predicate branch.
 
 ## NOTE
 
-5. `_strip_html` (81-88) joins `parser.chunks` with `""` before splitting, so
-   adjacent inline tags merge words (`<b>Apply</b><b>Now</b>` -> `ApplyNow`).
-   Fix: append a space on tag boundaries or join chunks with a space.
+4. **Filter helpers have no direct tests.** `filters.ts` `parseDateOnly` (14-30)
+   and `buildJobsWhere` (41-102) carry the impossible-date, literal `%`/`_`,
+   company-case and inclusive-range rules; no committed test exercises them.
+   Fix: add `filters.test.ts` if the task allowlist permits, otherwise record
+   the gap.
 
-6. `list_message_ids` (203-232) has no repeated-`nextPageToken` guard. If the
-   API repeats a token while every id is skipped, the loop never ends. Fix:
-   track seen tokens and break or raise a transient error on a repeat.
+5. **Long search/company input is silently lost.** `FilterBar.tsx` (87-94,
+   100-113) has no `maxLength`; a >200-char value is serialized, then dropped by
+   `parseJobListSearchParams` (job-list-params.ts 62, 78), wiping the input and
+   leaving the list unfiltered. Fix: `maxLength={200}` or truncate first.
 
-7. `run_once` (`worker/src/worker/run.py` 26-30) catches only
-   `psycopg.OperationalError`; schema/query errors escape as tracebacks. The
-   exit code is still non-zero, but log the class as a run-level DB failure.
-   Fix: catch `psycopg.Error` (or `DatabaseError`).
+6. **The limit select cannot represent every accepted limit.** `Pagination.tsx`
+   (38-47) offers 25/50/100, while `job-list-params.ts` (93-97) accepts any
+   1-100; a shared `limit=30` URL has no matching option. Fix: restrict the
+   parser or include the current value.
 
-8. `get_message` (238) uses `format="full"` while SPEC §7.2 step 3 says
-   `format='metadata'`; metadata cannot return a body, so the deviation is
-   necessary, but NOTES.md does not record it. Fix: document the deviation
-   (or amend SPEC) instead of reverting.
+7. **"Back to first page" clears all filters.** `JobsView.tsx` (227-230) calls
+   `handleClearAll` (118-121), so recovering from a bad cursor loses filters.
+   Fix: delete only `cursor` and reset the cursor stack.
+
+8. **Browser back/forward desyncs the cursor stack.** `JobsView.tsx` (46,
+   140-145) keeps it in state only; after back/forward, Previous can navigate to
+   the wrong page. Fix: reset the stack when `input.cursor` changes externally.
+
+9. **Pre-existing at HEAD, not this diff:** `worker/src/worker/db.py` never
+   commits; `JobStore.close()` (98-101) rolls back. The dashboard shows only
+   manually seeded rows until the task-4 blocker is fixed.
 
 ## Verified
 
-- Privacy: logs/errors contain no bodies, subjects or addresses; DB writes only
-  schema fields (including the intended `apply_email`), never sender/subject/
-  body; extractor errors are class + pydantic loc/msg, truncated.
-- Secrets: `.env`/`secrets/` untouched; `.gitignore`/`.dockerignore` intact;
-  no cloud calls; Gmail scope is `gmail.readonly` only.
-- Scope: changed files match the task-4 list; no SPEC, web or Dockerfile edits.
-- Unverified: NOTES.md test counts; live OAuth/token refresh.
+- Scope: only allowed task-5 files changed; no contracts, schema, migration,
+  worker, compose or Dockerfile edits; temporary smoke scripts removed.
+- Privacy: queries/UI/CSV expose job fields only (no apply_email, sender,
+  subject or body); server logs error names only; no cloud calls.
+- Secrets: `.env`/`secrets/` untouched; ignores unchanged; Gmail scope unchanged.
+- SQL: all user values bound; sort/dir fixed maps; CSV RFC 4180; 5,000 guard
+  correct by inspection. Unverified: NOTES.md test/smoke/manual results.
 
 FIX FIRST

@@ -1,9 +1,10 @@
 /**
- * jobs router — CONTRACT ONLY.
- * Every procedure throws NOT_IMPLEMENTED until NOTES.md tasks 5–7.
- * Do not add query logic here during the skeleton phase.
+ * jobs router. Tasks 5 and 7 implement list/stats/exportCsv here as thin
+ * wrappers over the read-only query module. Mutations remain stubs.
  */
 import { TRPCError } from "@trpc/server";
+
+import { exportJobsCsv, getJobStats, listJobs } from "../../jobs/queries";
 
 import {
   jobCreateInputSchema,
@@ -29,11 +30,26 @@ function notImplemented(procedure: string): never {
   });
 }
 
+/** Preserve tRPC errors; never expose SQL or connection details. */
+async function run<T>(procedure: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof TRPCError) throw error;
+    const name = error instanceof Error ? error.name : "UnknownError";
+    console.error(`[${procedure}] ${name}`);
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "Something went wrong. Please try again.",
+    });
+  }
+}
+
 export const jobsRouter = router({
   list: publicProcedure
     .input(jobListInputSchema)
     .output(jobListOutputSchema)
-    .query(() => notImplemented("jobs.list")),
+    .query(({ input }) => run("jobs.list", () => listJobs(input))),
 
   byId: publicProcedure
     .input(jobIdInputSchema)
@@ -60,10 +76,12 @@ export const jobsRouter = router({
     .output(jobDeleteOutputSchema)
     .mutation(() => notImplemented("jobs.delete")),
 
-  stats: publicProcedure.output(jobStatsOutputSchema).query(() => notImplemented("jobs.stats")),
+  stats: publicProcedure
+    .output(jobStatsOutputSchema)
+    .query(() => run("jobs.stats", getJobStats)),
 
   exportCsv: publicProcedure
     .input(jobExportCsvInputSchema)
     .output(jobExportCsvOutputSchema)
-    .mutation(() => notImplemented("jobs.exportCsv")),
+    .mutation(({ input }) => run("jobs.exportCsv", () => exportJobsCsv(input))),
 });
