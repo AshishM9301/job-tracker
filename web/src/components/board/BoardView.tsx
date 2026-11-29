@@ -3,7 +3,7 @@
 import type { z } from "zod";
 import { useCallback, useState } from "react";
 
-import { insertJobSorted, boardListInput, moveStats, removeJob } from "@/lib/board";
+import { boardListInput, planOptimisticMove } from "@/lib/board";
 import { JOB_STATUS_ORDER } from "@/lib/job-status";
 import { trpc } from "@/lib/trpc";
 import { trpcErrorCode } from "@/lib/trpc-error";
@@ -46,28 +46,21 @@ export function BoardView() {
       }));
       const stats = utils.jobs.stats.getData();
       const source = lists.find((entry) => entry.data?.items.some((item) => item.id === id));
+      const target = lists.find((entry) => entry.status === status);
       const from = source?.status;
+      const plan = planOptimisticMove(
+        source?.data ? { status: source.status, items: source.data.items } : undefined,
+        target?.data ? { status: target.status, items: target.data.items } : undefined,
+        stats?.byStatus,
+        id,
+        status,
+      );
 
-      if (from && from !== status && source?.data) {
-        const moved = source.data.items.find((item) => item.id === id);
-        utils.jobs.list.setData(boardListInput(from), {
-          ...source.data,
-          items: removeJob(source.data.items, id),
-        });
-        if (moved) {
-          const target = lists.find((entry) => entry.status === status)?.data;
-          if (target) {
-            utils.jobs.list.setData(boardListInput(status), {
-              ...target,
-              items: insertJobSorted(target.items, { ...moved, status }).slice(0, 100),
-            });
-          }
-        }
-        if (stats) {
-          utils.jobs.stats.setData(undefined, {
-            ...stats,
-            byStatus: moveStats(stats.byStatus, from, status),
-          });
+      if (from && from !== status && source?.data && target?.data && plan) {
+        utils.jobs.list.setData(boardListInput(from), { ...source.data, items: plan.source });
+        utils.jobs.list.setData(boardListInput(status), { ...target.data, items: plan.target });
+        if (stats && plan.stats) {
+          utils.jobs.stats.setData(undefined, { ...stats, byStatus: plan.stats });
         }
       }
       return { lists, stats };

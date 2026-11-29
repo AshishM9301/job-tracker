@@ -16,6 +16,80 @@ Next action: **Task 7 — scheduling + CSV export.**
 
 ---
 
+## Review fixes — task 6 board + task 5 pagination
+
+All web checks ran in containers with the `job-tracker-web-builder` image; no host
+Node toolchain was used. `.env` was never read or printed, `secrets/` was
+untouched, the compose binding stayed `127.0.0.1:${WEB_PORT:-3000}:3000`, and
+nothing was committed. Two temporary jobs were seeded via `psql` for the browser
+check and deleted afterwards (`DELETE 2`); no seed file was created. The task 6
+checkbox stays checked because every check passed.
+
+**Files touched**
+
+- Edited: `web/src/lib/board.ts`, `web/src/lib/board.test.ts`,
+  `web/src/components/board/BoardView.tsx`, `web/src/components/board/BoardColumn.tsx`,
+  `web/src/components/jobs/JobsView.tsx`, `web/src/server/jobs/cursor.ts`,
+  `web/src/server/jobs/cursor.test.ts`, this file.
+- Created: `web/src/lib/pagination.ts`, `web/src/lib/pagination.test.ts`.
+- Untouched: schema, migrations, contracts, tRPC routers/mutations, detail,
+  notes editor, `JobCard`, `Pagination.tsx`, filters, queries, worker, compose,
+  Dockerfile, package manifests. No new dependencies.
+
+**Fixes**
+
+- **Board optimistic move (`planOptimisticMove`).** Pure helper returns `null`
+  unless both source and target columns have data and the job exists with a
+  different status. `BoardView.onMutate` now computes the plan first and only
+  writes source/target lists (and stats when available) when the plan exists;
+  a missing target, missing job, same-status move or failed stats cache can no
+  longer leave a card in no column. `onError`/`onSettled` are unchanged.
+- **Board drop guard (`canDropOnColumn`).** `BoardColumn` derives `dropAllowed`
+  from the null-source / same-status / disabled rule and uses it in
+  `handleDrop`, so selected text, external links, same-column drops and drops
+  during a pending move make no `jobs.updateStatus` call. Highlighting is
+  unchanged.
+- **Table stale cursor (`derivePaginationState`).** `JobsView` derives a single
+  state from `nextCursor`, `isPlaceholderData`, `isFetching` and the previous
+  page stack. Both handlers re-check the fetching flags and the derived
+  `hasNext`/`hasPrevious`; the cursor is hidden and navigation disabled while
+  placeholder data is displayed. `Pagination.tsx` was not edited.
+- **Real cursor validation.** `cursor.ts` keeps the UUID/base64/length/sort/dir
+  checks and SQL casts, and adds a UTC calendar check for timestamps,
+  `parseDateOnly` for `posted_date`, and a lowercase check for `company`/`title`.
+  Impossible timestamps/dates and mixed-case values now fail before SQL.
+- **Predicate tests.** `cursor.test.ts` uses `PgDialect.sqlToQuery` to assert
+  value comparisons, the id tiebreaker direction, the `posted_date` NULL tail,
+  `lower(...)` and enum casts, plus bound params for every sort and direction.
+  Assertion strings/params match the real dialect output (e.g.
+  `[value, value, UUID]` for value comparisons, `[UUID]` for the NULL tail).
+
+**Verification**
+
+| Command | Result |
+|---|---|
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (also runs `next build`) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — only the `next lint` deprecation warning |
+| `docker run --rm job-tracker-web-builder npm test` | 73 passed (11 files; 50 before, +23 new) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker compose build web` | pass |
+| `docker compose up -d db migrate web` | web recreated; `docker compose ps -a migrate` → `Exited (0)` |
+
+**Manual browser checks**
+
+| Check | Result |
+|---|---|
+| `/board`: drag plain text with no card `dragSource` into a column | pass — no `jobs.updateStatus` request, no console error |
+| `/board`: same-column drop of a real card | pass — no request, no error |
+| `/board`: drag a card from `new` to `applied` | pass — one `jobs.updateStatus` POST, card in Applied, persisted after reload |
+| `/board`: simulate one failed column query | not run — the seven list queries are batched; `planOptimisticMove` unit test is the required proof |
+| `/?limit=25`: throttled Next/Previous while "Updating…" | not run — not enough rows (0 jobs after cleanup; fewer than 26). `derivePaginationState` unit test covers the state. |
+
+NOTE items 3–5 (task 6) and 4–9 (task 5) remain optional and were not fixed.
+
+---
+
 ## Task checklist
 
 Work strictly in this order. Each task is sized for one short session. Do not start a

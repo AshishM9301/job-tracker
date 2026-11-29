@@ -9,6 +9,8 @@ import { z } from "zod";
 import { jobs } from "../db/schema";
 import { jobStatusSchema } from "../trpc/contracts";
 
+import { parseDateOnly } from "./filters";
+
 export const JOB_SORT_KEYS = [
   "created_at",
   "posted_date",
@@ -23,15 +25,47 @@ export type JobSortDir = (typeof JOB_SORT_DIRECTIONS)[number];
 
 const MAX_CURSOR_LENGTH = 500;
 
-const timestampValue = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
-const dateValue = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable();
+const TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/;
+
+/** Regex shape plus a real UTC calendar check; rejects e.g. 2026-02-31. */
+function isValidTimestamp(value: string): boolean {
+  const match = TIMESTAMP_PATTERN.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, 0);
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second
+  );
+}
+
+const timestampValue = z.string().refine(isValidTimestamp, "Invalid timestamp");
+const dateValue = z
+  .string()
+  .refine((value) => parseDateOnly(value) !== null, "Invalid date")
+  .nullable();
+const lowerCaseValue = z.string().refine((value) => value === value.toLowerCase(), "Cursor value must be lowercase");
 const baseFields = { v: z.literal(1), dir: z.enum(JOB_SORT_DIRECTIONS), id: z.string().uuid() };
 
 const cursorPayloadSchema = z.discriminatedUnion("sort", [
   z.object({ ...baseFields, sort: z.literal("created_at"), value: timestampValue }),
   z.object({ ...baseFields, sort: z.literal("posted_date"), value: dateValue }),
-  z.object({ ...baseFields, sort: z.literal("company"), value: z.string() }),
-  z.object({ ...baseFields, sort: z.literal("title"), value: z.string() }),
+  z.object({ ...baseFields, sort: z.literal("company"), value: lowerCaseValue }),
+  z.object({ ...baseFields, sort: z.literal("title"), value: lowerCaseValue }),
   z.object({ ...baseFields, sort: z.literal("status"), value: jobStatusSchema }),
 ]);
 

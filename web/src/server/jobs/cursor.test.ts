@@ -1,4 +1,5 @@
 import { TRPCError } from "@trpc/server";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
 
 import { jobStatusSchema } from "../trpc/contracts";
@@ -16,6 +17,7 @@ import {
 const UUID = "00000000-0000-4000-8000-000000000001";
 const SORTS: readonly JobSortKey[] = ["created_at", "posted_date", "company", "title", "status"];
 const DIRS: readonly JobSortDir[] = ["asc", "desc"];
+const dialect = new PgDialect();
 
 function valueFor(sort: JobSortKey): string | null {
   switch (sort) {
@@ -51,6 +53,16 @@ function expectBad(run: () => unknown): void {
     return;
   }
   throw new Error("Expected BAD_REQUEST");
+}
+
+function rawCursor(payload: object): string {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function predicateQuery(sort: JobSortKey, dir: JobSortDir, value: string | null) {
+  const predicate = keysetPredicate(sort, dir, payloadFor(sort, dir, value));
+  expect(predicate).toBeDefined();
+  return dialect.sqlToQuery(predicate!);
 }
 
 describe("cursor", () => {
@@ -111,5 +123,108 @@ describe("cursor", () => {
     expect(
       keysetPredicate("posted_date", "desc", payloadFor("posted_date", "desc", null)),
     ).toBeDefined();
+  });
+});
+
+describe("cursor value validation", () => {
+  it("rejects impossible timestamps", () => {
+    for (const value of ["2026-13-40T25:61:61.000000Z", "2026-02-31T10:00:00.000000Z"]) {
+      const raw = rawCursor({ v: 1, sort: "created_at", dir: "desc", id: UUID, value });
+      expectBad(() => decodeCursor(raw, "created_at", "desc"));
+    }
+  });
+
+  it("rejects impossible dates", () => {
+    const raw = rawCursor({ v: 1, sort: "posted_date", dir: "desc", id: UUID, value: "2026-02-31" });
+    expectBad(() => decodeCursor(raw, "posted_date", "desc"));
+  });
+
+  it("rejects mixed-case company and title values", () => {
+    for (const [sort, value] of [
+      ["company", "Acme"],
+      ["title", "Backend Engineer"],
+    ] as const) {
+      const raw = rawCursor({ v: 1, sort, dir: "desc", id: UUID, value });
+      expectBad(() => decodeCursor(raw, sort, "desc"));
+    }
+  });
+
+  it("accepts real leap-day timestamps and dates", () => {
+    const timestamp = "2024-02-29T23:59:59.123456Z";
+    expect(
+      decodeCursor(encodeCursor(payloadFor("created_at", "desc", timestamp)), "created_at", "desc").value,
+    ).toBe(timestamp);
+
+    const date = "2024-02-29";
+    expect(
+      decodeCursor(encodeCursor(payloadFor("posted_date", "desc", date)), "posted_date", "desc").value,
+    ).toBe(date);
+  });
+});
+
+describe("keysetPredicate SQL", () => {
+  it("compares created_at descending and ties by id descending", () => {
+    const value = "2026-11-20T10:00:00.123456Z";
+    const query = predicateQuery("created_at", "desc", value);
+
+    expect(query.sql).toContain('"jobs"."created_at" < $1::timestamptz');
+    expect(query.sql).toContain('"jobs"."created_at" = $2::timestamptz');
+    expect(query.sql).toContain('"jobs"."id" < $3::uuid');
+    expect(query.params).toEqual([value, value, UUID]);
+  });
+
+  it("compares created_at ascending and ties by id ascending", () => {
+    const value = "2026-11-20T10:00:00.123456Z";
+    const query = predicateQuery("created_at", "asc", value);
+
+    expect(query.sql).toContain('"jobs"."created_at" > $1::timestamptz');
+    expect(query.sql).toContain('"jobs"."created_at" = $2::timestamptz');
+    expect(query.sql).toContain('"jobs"."id" > $3::uuid');
+    expect(query.params).toEqual([value, value, UUID]);
+  });
+
+  it("keeps only the NULL tail and id tiebreaker for a null posted_date", () => {
+    const query = predicateQuery("posted_date", "desc", null);
+
+    expect(query.sql).toContain('"jobs"."posted_date" is null');
+    expect(query.sql).toContain('"jobs"."id" < $1::uuid');
+    expect(query.sql).not.toContain("::date");
+    expect(query.params).toEqual([UUID]);
+  });
+
+  it("includes the date comparison, equality, NULL tail and id tiebreaker for a real date", () => {
+    const value = "2026-11-10";
+    const query = predicateQuery("posted_date", "desc", value);
+
+    expect(query.sql).toContain('"jobs"."posted_date" < $1::date');
+    expect(query.sql).toContain('"jobs"."posted_date" = $2::date');
+    expect(query.sql).toContain('"jobs"."posted_date" is null');
+    expect(query.sql).toContain('"jobs"."id" < $3::uuid');
+    expect(query.params).toEqual([value, value, UUID]);
+  });
+
+  it("lowercases company and title values and ties by id", () => {
+    const company = "acme, inc.";
+    const byCompany = predicateQuery("company", "desc", company);
+    expect(byCompany.sql).toContain('lower("jobs"."company") < $1');
+    expect(byCompany.sql).toContain('lower("jobs"."company") = $2');
+    expect(byCompany.sql).toContain('"jobs"."id" < $3::uuid');
+    expect(byCompany.params).toEqual([company, company, UUID]);
+
+    const title = "backend engineer";
+    const byTitle = predicateQuery("title", "asc", title);
+    expect(byTitle.sql).toContain('lower("jobs"."title") > $1');
+    expect(byTitle.sql).toContain('lower("jobs"."title") = $2');
+    expect(byTitle.sql).toContain('"jobs"."id" > $3::uuid');
+    expect(byTitle.params).toEqual([title, title, UUID]);
+  });
+
+  it("casts status values to job_status and ties by id", () => {
+    const query = predicateQuery("status", "desc", "applied");
+
+    expect(query.sql).toContain('"jobs"."status" < $1::job_status');
+    expect(query.sql).toContain('"jobs"."status" = $2::job_status');
+    expect(query.sql).toContain('"jobs"."id" < $3::uuid');
+    expect(query.params).toEqual(["applied", "applied", UUID]);
   });
 });

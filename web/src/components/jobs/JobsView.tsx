@@ -12,6 +12,7 @@ import {
   serializeJobListSearchParams,
   type JobListParams,
 } from "@/lib/job-list-params";
+import { derivePaginationState } from "@/lib/pagination";
 import { trpc } from "@/lib/trpc";
 import type { JobStatus } from "@/server/trpc/contracts";
 
@@ -59,11 +60,17 @@ export function JobsView() {
   );
 
   const listQuery = trpc.jobs.list.useQuery(input, { placeholderData: keepPreviousData });
+  const pagination = derivePaginationState({
+    nextCursor: listQuery.data?.nextCursor,
+    isPlaceholderData: listQuery.isPlaceholderData,
+    isFetching: listQuery.isFetching,
+    previousCount: cursorStack.length,
+  });
   const statsQuery = trpc.jobs.stats.useQuery();
   const exportMutation = trpc.jobs.exportCsv.useMutation();
 
   const items = listQuery.data?.items ?? [];
-  const nextCursor = listQuery.data?.nextCursor ?? null;
+  const nextCursor = pagination.nextCursor;
 
   const handleSearch = useCallback(
     (value: string) => {
@@ -132,17 +139,19 @@ export function JobsView() {
   );
 
   const handleNext = useCallback(() => {
-    if (!nextCursor) return;
+    if (!pagination.hasNext || !nextCursor) return;
+    if (listQuery.isFetching || listQuery.isPlaceholderData) return;
     setCursorStack((stack) => [...stack, input.cursor]);
     navigate({ cursor: nextCursor }, false);
-  }, [nextCursor, input.cursor, navigate]);
+  }, [pagination.hasNext, nextCursor, listQuery.isFetching, listQuery.isPlaceholderData, input.cursor, navigate]);
 
   const handlePrevious = useCallback(() => {
-    if (cursorStack.length === 0) return;
+    if (!pagination.hasPrevious) return;
+    if (listQuery.isFetching || listQuery.isPlaceholderData) return;
     const previous = cursorStack.at(-1);
     setCursorStack((stack) => stack.slice(0, -1));
     navigate({ cursor: previous }, false);
-  }, [cursorStack, navigate]);
+  }, [pagination.hasPrevious, listQuery.isFetching, listQuery.isPlaceholderData, cursorStack, navigate]);
 
   const handleLimitChange = useCallback(
     (limit: number) => navigate({ limit }, true),
@@ -253,8 +262,8 @@ export function JobsView() {
           <Pagination
             limit={input.limit}
             pageCount={items.length}
-            hasNext={Boolean(nextCursor)}
-            hasPrevious={cursorStack.length > 0}
+            hasNext={pagination.hasNext}
+            hasPrevious={pagination.hasPrevious}
             onPrevious={handlePrevious}
             onNext={handleNext}
             onLimitChange={handleLimitChange}

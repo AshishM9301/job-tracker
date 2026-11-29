@@ -27,6 +27,43 @@ export function removeJob(column: readonly JobSummary[], id: string): JobSummary
   return column.filter((item) => item.id !== id);
 }
 
+export interface OptimisticMovePlan {
+  source: JobSummary[];
+  target: JobSummary[];
+  stats: Record<JobStatus, number> | null;
+}
+
+/**
+ * Plan an optimistic move from cached columns. Returns null unless both the
+ * source and target columns have data and the job exists with a different
+ * status, so a card is never removed without a destination.
+ */
+export function planOptimisticMove(
+  source: { status: JobStatus; items: readonly JobSummary[] } | undefined,
+  target: { status: JobStatus; items: readonly JobSummary[] } | undefined,
+  stats: Record<JobStatus, number> | undefined,
+  id: string,
+  to: JobStatus,
+): OptimisticMovePlan | null {
+  if (!source || !target) return null;
+  const moved = source.items.find((item) => item.id === id);
+  if (!moved || moved.status === to) return null;
+  return {
+    source: removeJob(source.items, id),
+    target: insertJobSorted(target.items, { ...moved, status: to }).slice(0, 100),
+    stats: stats ? moveStats(stats, source.status, to) : null,
+  };
+}
+
+/** A drop is allowed only for a real card crossing columns while enabled. */
+export function canDropOnColumn(
+  dragSource: JobStatus | null,
+  target: JobStatus,
+  disabled: boolean,
+): boolean {
+  return dragSource !== null && dragSource !== target && !disabled;
+}
+
 /** Optimistic column counts; a same-status move is a no-op. */
 export function moveStats(
   byStatus: Record<JobStatus, number>,

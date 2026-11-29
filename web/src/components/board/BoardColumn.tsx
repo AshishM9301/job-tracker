@@ -2,7 +2,7 @@
 
 import { useState, type DragEvent } from "react";
 
-import { boardListInput } from "@/lib/board";
+import { boardListInput, canDropOnColumn } from "@/lib/board";
 import { trpc } from "@/lib/trpc";
 import { JobStatusBadge } from "@/components/jobs/JobStatusBadge";
 import type { JobStatus } from "@/server/trpc/contracts";
@@ -35,7 +35,7 @@ export function BoardColumn({
   const query = trpc.jobs.list.useQuery(boardListInput(status));
   const [enterDepth, setEnterDepth] = useState(0);
   const jobs = query.data?.items ?? [];
-  const dropAllowed = dragSource !== null && dragSource !== status && !disabled;
+  const dropAllowed = canDropOnColumn(dragSource, status, disabled);
   const highlighted = dropAllowed && enterDepth > 0;
   const capped =
     Boolean(query.data?.nextCursor) || (statCount !== undefined && statCount > jobs.length);
@@ -55,8 +55,7 @@ export function BoardColumn({
     event.preventDefault();
     setEnterDepth(0);
     const id = event.dataTransfer.getData("text/plain");
-    // Same-column drops are ignored in the UI; no API call is made.
-    if (!id || dragSource === status) return;
+    if (!dropAllowed || !id) return;
     onMove(id, status);
     onDragEnd();
   };
