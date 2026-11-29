@@ -415,7 +415,7 @@ All procedures are `publicProcedure` in v1 (localhost only). Every input and out
 | `jobs.byId` | `{ id: uuid }` | `JobDetail` |
 | `jobs.create` | `{ title, company, location?, link?, applyEmail?, source?, postedDate?, notes? }` | `JobSummary` |
 | `jobs.update` | `{ id, title?, company?, location?, link?, applyEmail?, postedDate?, notes? }` | `JobSummary` |
-| `jobs.updateStatus` | `{ id: uuid, status: JobStatus, note?: string (max 2000) }` | `{ job: JobSummary, history: StatusHistoryEntry }` |
+| `jobs.updateStatus` | `{ id: uuid, status: JobStatus, note?: string (max 2000) }` | `{ job: JobSummary, history: StatusHistoryEntry \| null }` |
 | `jobs.delete` | `{ id: uuid }` | `{ id: uuid, deleted: true }` |
 | `jobs.stats` | `{}` | `{ total: number, byStatus: Record<JobStatus, number> }` |
 | `jobs.exportCsv` | same filter object as `jobs.list` without `limit`/`cursor` | `{ filename: string, csv: string }` |
@@ -426,7 +426,7 @@ All procedures are `publicProcedure` in v1 (localhost only). Every input and out
 Behaviour notes (to implement in later tasks):
 
 - `jobs.list` filters combine with AND; each array filter is OR internally. `q` is a case-insensitive match on title/company/location. Cursor = opaque base64 of `(sortValue, id)`.
-- `jobs.updateStatus` runs in a transaction: update `jobs.status`/`updated_at`/`applied_at`, then insert `status_history` only if the status actually changed.
+- `jobs.updateStatus` runs in a transaction: update `jobs.status`/`updated_at`/`applied_at`, then insert `status_history` only if the status actually changed. `history: null` means the requested status equalled the current status, so no row was written and `updated_at`/`applied_at` were left untouched. `applied_at` is set only on the first transition into `applied` and is never cleared.
 - `jobs.exportCsv` returns the CSV as a string (bounded by a 5 000-row guard); the browser triggers the download.
 - `emails.list` exposes IDs and statuses only. No subject, sender, or body ever.
 - Errors use `TRPCError` with `BAD_REQUEST` (validation), `NOT_FOUND`, `INTERNAL_SERVER_ERROR`.

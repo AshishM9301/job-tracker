@@ -121,7 +121,7 @@ export const jobUpdateStatusInputSchema = jobIdInputSchema.extend({
 
 export const jobUpdateStatusOutputSchema = z.object({
   job: jobSummarySchema,
-  history: statusHistoryEntrySchema,
+  history: statusHistoryEntrySchema.nullable(),
 });
 
 export const jobDeleteOutputSchema = z.object({ id: uuidSchema, deleted: z.literal(true) });

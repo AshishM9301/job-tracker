@@ -2,16 +2,17 @@
 
 ## Current status
 
-**Tasks 1–5 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
-the initial migration and exits 0, `web` serves the working `/` jobs table plus
-placeholder detail/board/sync pages and a working tRPC `meta.health`/`meta.enums`.
-`jobs.list`, `jobs.stats` and `jobs.exportCsv` are implemented over real Postgres
-data with server-side filters, keyset pagination and filtered CSV download. The
-extractor, Gmail client, cheap filter, link normalization and worker pipeline are
-implemented and covered by offline and opt-in DB tests. The scheduler remains a
-task-7 stub; live Gmail access is still pending owner action.
+**Tasks 1–6 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+the initial migration and exits 0, `web` serves the working `/` jobs table, the
+kanban `/board` and `/jobs/[id]` detail page. `jobs.list`, `jobs.stats`,
+`jobs.exportCsv`, `jobs.byId`, `jobs.update` and `jobs.updateStatus` are implemented
+over real Postgres data; status changes append exactly one history row and set
+`applied_at` on the first `applied` transition. The extractor, Gmail client, cheap
+filter, link normalization and worker pipeline are implemented and covered by
+offline and opt-in DB tests. The scheduler remains a task-7 stub; live Gmail access
+is still pending owner action.
 
-Next action: **Task 6 — kanban + status history + job detail.**
+Next action: **Task 7 — scheduling + CSV export.**
 
 ---
 
@@ -119,7 +120,7 @@ task before the previous one's definition of done is met.
   posting via different tracking parameters render as one row with the normalized link;
   the CSV export contains no `utm_*`/`trk` parameters and no duplicate rows.
 
-### [ ] 6. dashboard: kanban + status history + job detail
+### [x] 6. dashboard: kanban + status history + job detail
 
 - **Inputs:** task 5, `jobs.byId`, `jobs.updateStatus`, `jobs.update`.
 - **Do:** implement the three procedures transactionally (history row only on real
@@ -143,6 +144,9 @@ task before the previous one's definition of done is met.
   thin reuse of the shared filter builder (RFC 4180 escaping, 5,000-row guard,
   filtered rows, UTC filename). Task 7 only adds scheduling and re-verifies the export;
   the scheduler itself is untouched here.
+- Task 6 did not touch scheduling or CSV export; both remain to be re-verified in
+  task 7. `jobs.create`, `jobs.delete` and `emails.list` still throw
+  `NOT_IMPLEMENTED` as planned.
 
 ### [ ] 8. security and code review
 
@@ -231,6 +235,112 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 6 (kanban, status history, job detail)
+
+All web checks ran in containers; the builder image was rebuilt after each edit.
+Port 3000 was held by this project's own `web` container, which was recreated —
+no unrelated container was stopped and no `WEB_PORT` change was needed. `.env` was
+never read or printed, `secrets/` was untouched, the compose web binding stayed
+`127.0.0.1:${WEB_PORT:-3000}:3000`, and nothing was committed. No schema, migration,
+package manifest, worker file, table-view file, scheduler, CSV, filter, Gmail, Ollama
+or Redis code was changed.
+
+**Files touched**
+
+- Created: `web/src/lib/{job-status,board,notes,format,trpc-error}.ts`,
+  `web/src/server/jobs/{map,errors,patch,detail,mutations}.ts`,
+  `web/src/components/board/{BoardView,BoardColumn,JobCard}.tsx`,
+  `web/src/components/jobs/{JobDetailView,StatusHistoryTimeline,NotesEditor,StatusUpdateForm}.tsx`,
+  `web/src/app/jobs/[id]/not-found.tsx`,
+  `web/src/lib/{board,job-status,notes,format}.test.ts`,
+  `web/src/server/jobs/{map,patch,errors}.test.ts`.
+- Edited: `web/src/server/trpc/contracts.ts` (one line: nullable `history`),
+  `web/src/server/trpc/routers/jobs.ts` (`byId`/`update`/`updateStatus` only),
+  `web/src/app/board/page.tsx`, `web/src/app/jobs/[id]/page.tsx`, `SPEC.md` §9, this file.
+- Temporary (created, run, deleted): `web/scripts/seed-task6.sql`,
+  `web/scripts/verify-task6.mjs` (plus a one-off debug script, also deleted).
+- Untouched: `schema.ts`, `drizzle/`, `queries.ts`, `filters.ts`, `cursor.ts`, `csv.ts`,
+  `job-list-params.ts`, `JobsView`, `JobsTable`, `FilterBar`, `Pagination`,
+  `JobStatusBadge`, root `page.tsx`, `layout.tsx`, `globals.css`, `docker-compose.yml`,
+  `web/Dockerfile`, `next.config.ts`, `package.json`, `package-lock.json`, all worker
+  files and `scripts/gmail_auth.py`.
+
+**Decisions**
+
+- **Nullable `history` on a no-op.** `jobUpdateStatusOutputSchema.history` is now
+  `statusHistoryEntrySchema.nullable()`; `null` means the requested status equalled
+  the stored status, so no row was written. Returning an old entry or inventing one
+  would be a lie. This is the only contract change; `jobs.create`/`delete` and
+  `emails.list` still throw `NOT_IMPLEMENTED`.
+- **Native DnD plus status select.** HTML5 drag-and-drop is desktop-only, so every
+  card also has an `<select aria-label="Move … to another status">` as the
+  keyboard/touch path. Both call the same move function; same-column drops are
+  ignored in the UI without an API call.
+- **100 cards per column.** Each of the seven columns issues the exact
+  `boardListInput(status)` (`status:[s], sort:created_at, dir:desc, limit:100`);
+  the 100 cap is an accepted v1 limitation, flagged as "Showing first 100 of N"
+  when `nextCursor` or the global stat count says there are more.
+- **Optimistic snapshot/rollback.** `onMutate` cancels all seven list queries and
+  stats, snapshots them, removes the card from its source column, inserts it sorted
+  into the target, and adjusts counts; `onError` restores the snapshots that exist
+  and shows a `role="alert"` message (invalidation instead on `NOT_FOUND`);
+  `onSettled` always invalidates all `jobs.list` and `jobs.stats` queries.
+- **Notes debounce/flush/serialisation.** 700 ms debounce, flush on blur, one request
+  in flight at a time, and a second save after success if the value changed while
+  saving. Blank text is stored as NULL. The cached `jobs.byId` notes are updated
+  locally on success; `byId` is never invalidated on save, so a refetch cannot
+  overwrite in-flight typing. The timer is cleared on unmount and no state is set
+  after unmount.
+- **`applied_at` first-only.** Set to the post-lock `now` only on the first
+  transition into `applied`; never cleared on later transitions or no-ops.
+- **Explicit `changedAt` after the row lock.** Avoids Postgres `now()` transaction
+  start ordering races; history order is `changed_at ASC, id ASC` from the server
+  and the timeline does not re-sort.
+- **Link conflict → `CONFLICT`.** A `23505` on `jobs_link_unique` (walking `cause`)
+  becomes a generic tRPC `CONFLICT`; the transaction rolls back and no SQL text
+  reaches the UI. Impossible dates and empty patches are `BAD_REQUEST`.
+- **`updated_at` only on a real change.** `buildJobPatch` returns only actual
+  differences; an all-equal patch returns the current summary without a write.
+- **No new dependencies, no `mailto:`.** Native DnD and a plain `<select>`; apply
+  email is plain text, email id is monospace/truncated, and `draft_id` is never
+  rendered. No email body, subject or sender is fetched anywhere on the detail page.
+
+**Verification**
+
+| Command | Result |
+|---|---|
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (build runs `next build`) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — only the `next lint` deprecation warning |
+| `docker run --rm job-tracker-web-builder npm test` | 50 passed (10 files; 30 new task-6 tests + 20 task-5) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker compose build web` + `docker compose up -d db migrate web` | migrate `Exited (0)`; web `127.0.0.1:3000`; `meta.health` 200 |
+| `docker run --rm --network job-tracker_internal … node /scripts/verify-task6.mjs` | 16 passed, 0 failed |
+| prefix-scoped seed / cleanup SQL | 2 jobs + 3 history rows inserted; `DELETE 2`; 0 remaining |
+| Browser at `http://127.0.0.1:3000/board` and `/jobs/[id]` | seven columns in order, cards and counts; card moved by drag and by select, persisted after reload; B timeline `new`, `saved`, `interview`; status form added `offer` with note and kept applied date; notes saved/cleared and persisted; apply email + email id visible; 0 `mailto:` links; invalid UUID and random UUID both show local "Job not found"; no JS console errors (one expected HTTP 404 for the missing-id query) |
+
+**Limitations / deviations**
+
+- The smoke script could not use the prompt's literal `{"0":{"json": <input>}}` POST
+  body: this project has no superjson transformer, so a tRPC 11 batch input is
+  `{"0": <input>}`, and query endpoints answer 405 to POST. The temporary script
+  therefore sends raw input and falls back to GET for queries. Only procedure
+  behaviour was asserted; no full payloads, emails or connection details were printed.
+- A real pointer drag could not be driven by the browser tool (the draggable
+  `<article>` has no accessible ref and the title link is intentionally
+  `draggable={false}`). The DnD handlers were exercised by dispatching DOM
+  `dragstart`/`dragover`/`dragenter`/`drop` events in the browser; the status-select
+  path was exercised with real user interaction. Both paths moved a card and the
+  move persisted after reload.
+- The 100-card cap and "showing first 100 of N" hint were code-reviewed, not
+  exercised with more than 100 rows in one status. Client navigation while the
+  notes debounce is pending was not tested. There are no React component tests
+  (as specified).
+- `vitest run` still prints the pre-existing non-fatal Vite native-config warning.
+- Temporary SQL/JS files were deleted; no commit was made.
 
 ---
 

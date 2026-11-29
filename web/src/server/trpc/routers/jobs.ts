@@ -4,6 +4,8 @@
  */
 import { TRPCError } from "@trpc/server";
 
+import { getJobById } from "../../jobs/detail";
+import { updateJob, updateJobStatus } from "../../jobs/mutations";
 import { exportJobsCsv, getJobStats, listJobs } from "../../jobs/queries";
 
 import {
@@ -54,7 +56,7 @@ export const jobsRouter = router({
   byId: publicProcedure
     .input(jobIdInputSchema)
     .output(jobDetailSchema)
-    .query(() => notImplemented("jobs.byId")),
+    .query(({ input }) => run("jobs.byId", () => getJobById(input.id))),
 
   create: publicProcedure
     .input(jobCreateInputSchema)
@@ -64,12 +66,12 @@ export const jobsRouter = router({
   update: publicProcedure
     .input(jobUpdateInputSchema)
     .output(jobSummarySchema)
-    .mutation(() => notImplemented("jobs.update")),
+    .mutation(({ input }) => run("jobs.update", () => updateJob(input))),
 
   updateStatus: publicProcedure
     .input(jobUpdateStatusInputSchema)
     .output(jobUpdateStatusOutputSchema)
-    .mutation(() => notImplemented("jobs.updateStatus")),
+    .mutation(({ input }) => run("jobs.updateStatus", () => updateJobStatus(input))),
 
   delete: publicProcedure
     .input(jobIdInputSchema)

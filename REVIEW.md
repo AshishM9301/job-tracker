@@ -1,76 +1,73 @@
-# Task 5 Review
+# Task 6 Review
 
-Scope: uncommitted task-5 changes since b6640f0. Read-only; tests, typecheck,
-lint and build were not run, so NOTES.md's verification table is unverified.
+Scope: uncommitted task-6 changes since 86cc703. Read-only; no checks were run,
+so NOTES.md's typecheck/lint/build/test/smoke/manual results are unverified.
+The 50 unit cases match the 10 test files by count.
 
 ## BLOCKER
 
-1. **Stale `nextCursor` can skip rows.** `web/src/components/jobs/JobsView.tsx`
-   takes `nextCursor` from `listQuery.data` (66) while `keepPreviousData` (61)
-   still returns the previous query's page after a filter/sort/limit change.
-   `handleNext` (134-138) sends the new filters with the old cursor;
-   `decodeCursor` validates the cursor's schema and sort/dir (cursor.ts
-   136-151) but cannot know the filters changed, so the server applies the new
-   WHERE after an old-result boundary and silently skips rows (task-5 §5.3).
-   Fix: expose `nextCursor` only when `!listQuery.isPlaceholderData`, and
-   disable Next/Previous while fetching.
+1. **Optimistic move can remove a card without inserting it.**
+   `web/src/components/board/BoardView.tsx` `onMutate` (51-71) removes the job
+   from the source column (53-56) and adjusts stats (66-71) before checking the
+   target cache (58-59). When the target column's `jobs.list` data is undefined
+   (initial load, failed column query, evicted cache), the card is in no column
+   and the counts are shifted until `onSettled` refetches. This breaks the §5.4
+   optimistic-move contract and is visible whenever a column shows its
+   error/Retry state.
+   Fix: resolve `target` first; only remove from source, insert into target and
+   call `moveStats` when both `source.data` and `target` exist. Otherwise return
+   the snapshots unchanged and let the mutation plus invalidation reconcile.
 
 ## SHOULD FIX
 
-2. **Cursor values are shape-validated only.** `web/src/server/jobs/cursor.ts`
-   `timestampValue`/`dateValue` (26-27) accept impossible values such as
-   `2026-13-40T25:61:61.000000Z` or `2026-02-31`; `valueExpression` (76-88)
-   casts them in Postgres, yielding 500 instead of BAD_REQUEST. The
-   `company`/`title` values (30-36) are not lowercased, so an edited cursor can
-   compare mixed case against `lower(column)` and return wrong pages. Fix:
-   validate real calendar/timestamp values (or map cast errors to
-   BAD_REQUEST) and normalize/reject non-lowercase company/title values.
-
-3. **Pagination predicates are not behavior-tested.** `cursor.test.ts` 105-114
-   only asserts `keysetPredicate(...)` is defined; the SQL, the `posted_date`
-   NULL tail and the id tiebreaker are untested. NOTES.md (298, 302-303) says
-   the temporary smoke script checked pagination, but the script is deleted and
-   the claim is unverified. Fix: re-run a documented smoke check or add a test
-   that asserts each predicate branch.
+2. **Column drop ignores `dropAllowed`.**
+   `web/src/components/board/BoardColumn.tsx` `handleDrop` (54-62) checks only
+   `!id` and `dragSource === status`; `dropAllowed` (38), which also covers
+   `disabled` and a null `dragSource`, is used only for highlighting. Dragging
+   selected text or a link into a column calls `updateStatus` with a non-UUID
+   and shows a spurious error; a drop while a move is pending is stopped only by
+   `BoardView.handleMove`'s pending guard.
+   Fix: after `setEnterDepth(0)`, `if (!dropAllowed || !id) return;` (or check
+   `disabled`, `dragSource === null` and same status explicitly).
 
 ## NOTE
 
-4. **Filter helpers have no direct tests.** `filters.ts` `parseDateOnly` (14-30)
-   and `buildJobsWhere` (41-102) carry the impossible-date, literal `%`/`_`,
-   company-case and inclusive-range rules; no committed test exercises them.
-   Fix: add `filters.test.ts` if the task allowlist permits, otherwise record
-   the gap.
+3. **Detail read is not a snapshot.** `web/src/server/jobs/detail.ts`
+   `getJobById` (12-20) reads `jobs` then `status_history` in separate
+   autocommit queries; a concurrent status write can return a header status that
+   disagrees with the last timeline entry. Fix: read both in one
+   repeatable-read transaction or a single joined/lateral query.
 
-5. **Long search/company input is silently lost.** `FilterBar.tsx` (87-94,
-   100-113) has no `maxLength`; a >200-char value is serialized, then dropped by
-   `parseJobListSearchParams` (job-list-params.ts 62, 78), wiping the input and
-   leaving the list unfiltered. Fix: `maxLength={200}` or truncate first.
+4. **Notes blur can duplicate an in-flight save.**
+   `web/src/components/jobs/NotesEditor.tsx` `save` (50-53, 72-77) sets
+   `pendingRef` when called while a save is in flight, even if the text is
+   unchanged; `handleBlur` (95-101) can trigger this during the debounce save,
+   so `finally` sends the same text again (a no-op `jobs.update`). The debounce
+   also fires after a type-and-revert. Fix: clear `pendingRef` in the success
+   branch when the normalized text matches, and skip the timer save when
+   `dirtyRef` is false.
 
-6. **The limit select cannot represent every accepted limit.** `Pagination.tsx`
-   (38-47) offers 25/50/100, while `job-list-params.ts` (93-97) accepts any
-   1-100; a shared `limit=30` URL has no matching option. Fix: restrict the
-   parser or include the current value.
-
-7. **"Back to first page" clears all filters.** `JobsView.tsx` (227-230) calls
-   `handleClearAll` (118-121), so recovering from a bad cursor loses filters.
-   Fix: delete only `cursor` and reset the cursor stack.
-
-8. **Browser back/forward desyncs the cursor stack.** `JobsView.tsx` (46,
-   140-145) keeps it in state only; after back/forward, Previous can navigate to
-   the wrong page. Fix: reset the stack when `input.cursor` changes externally.
-
-9. **Pre-existing at HEAD, not this diff:** `worker/src/worker/db.py` never
-   commits; `JobStore.close()` (98-101) rolls back. The dashboard shows only
-   manually seeded rows until the task-4 blocker is fixed.
+5. **Core mutation semantics lack a committed test.** The 30 new tests cover
+   the pure helpers; `updateStatus` (no-op, first-only `applied_at`, history
+   rollback) and `getJobById` ordering were exercised only by the deleted smoke
+   script, whose 16-check claim cannot be re-run here. Fix: record the gap as
+   accepted, or add a DB-backed test if the task allowlist permits.
 
 ## Verified
 
-- Scope: only allowed task-5 files changed; no contracts, schema, migration,
-  worker, compose or Dockerfile edits; temporary smoke scripts removed.
-- Privacy: queries/UI/CSV expose job fields only (no apply_email, sender,
-  subject or body); server logs error names only; no cloud calls.
-- Secrets: `.env`/`secrets/` untouched; ignores unchanged; Gmail scope unchanged.
-- SQL: all user values bound; sort/dir fixed maps; CSV RFC 4180; 5,000 guard
-  correct by inspection. Unverified: NOTES.md test/smoke/manual results.
+- Scope: only task-6 allowlisted files plus `prompts/task-6.md`; no schema,
+  migration, package, worker, task-5 or task-7 edits; `create`/`delete` remain
+  `NOT_IMPLEMENTED`.
+- Contract: only `history` made nullable; SPEC §9 matches; a no-op writes
+  nothing and leaves `updated_at`/`applied_at` untouched.
+- Privacy/secrets: detail renders job fields, apply email as plain text and
+  email id; draft id is not rendered, and there is no `mailto:`, email
+  body/subject/sender, SQL or connection text.
+- Server: `FOR UPDATE`, post-lock `changedAt`, exactly one history row on a real
+  change, rollback if the insert fails, first-only `applied_at`, `CONFLICT` on
+  `jobs_link_unique`; values are bound.
+- UI: seven columns, cap hint, per-column states, native DnD + select, snapshot
+  rollback, debounced serialized notes, server-ordered timeline.
+- Unverified: test/typecheck/lint/build/smoke/manual results in NOTES.md.
 
 FIX FIRST
