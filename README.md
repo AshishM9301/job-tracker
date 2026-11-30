@@ -46,7 +46,21 @@ it. The database is never published to the host. To inspect it:
 docker compose exec db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
-Redis is optional and unused in v1; it only starts with `docker compose --profile queue up`.
+Redis is optional and unused by the scheduled worker; it only starts with
+`docker compose --profile queue up redis`.
+
+### Manual sync (optional)
+
+Start Redis and the queue consumer explicitly:
+
+```bash
+docker compose --profile queue up -d redis queue-worker
+```
+
+The **Sync now** button on <http://127.0.0.1:3000/emails> enqueues one batch. A second click
+while the request is pending is ignored; the page polls run state, times and counts. If Redis is
+down the button reports "Queue unavailable — the scheduled sync still runs", and the scheduled
+worker keeps working. Without the `queue` profile, behaviour is the same v1 stack.
 
 ## Ollama on Linux (important)
 

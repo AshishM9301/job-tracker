@@ -2,21 +2,134 @@
 
 ## Current status
 
-**Tasks 1–8 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–9 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
-kanban `/board` and `/jobs/[id]` detail page. `jobs.list`, `jobs.stats`,
-`jobs.exportCsv`, `jobs.byId`, `jobs.update` and `jobs.updateStatus` are implemented
-over real Postgres data; status changes append exactly one history row and set
-`applied_at` on the first `applied` transition. The extractor, Gmail client, cheap
-filter, link normalization, worker pipeline and scheduler are implemented and
-covered by offline and opt-in DB tests. The task 8 security review is complete and
-every check is green. Live Gmail access is still pending owner action.
+kanban `/board` and `/jobs/[id]` detail page, and `/emails` with the optional
+manual-sync panel. `jobs.list`, `jobs.stats`, `jobs.exportCsv`, `jobs.byId`,
+`jobs.update` and `jobs.updateStatus` are implemented over real Postgres data;
+status changes append exactly one history row and set `applied_at` on the first
+`applied` transition. The extractor, Gmail client, cheap filter, link normalization,
+worker pipeline and scheduler are implemented and covered by offline and opt-in DB
+tests. The task 8 security review is complete and every check is green. Task 9 adds
+the optional Redis queue, the "Sync now" action, a bounded-retry consumer and run
+status in the UI; all worker/web/compose checks are green. Live Gmail access is still
+pending owner action.
 
-Tasks 9 (Redis queue + "Sync now") and 10 (Gmail drafts) are later work and remain
-unchecked.
+Task 10 (Gmail drafts) remains later and unchecked.
 
 Next action: **none in this session** — live Gmail OAuth needs owner action before
-any real batch; tasks 9 and 10 are later.
+any real batch; only task 10 remains.
+
+---
+
+## Session notes — task 9 (Redis queue + Sync now)
+
+All Python/pytest/ruff checks ran in the `job-tracker-worker` image via plain
+`docker run` (never `docker compose run worker` / `queue-worker`, no `secrets/` bind
+mount). All Node/npm checks and the web dependency resolution ran in
+`job-tracker-web-builder`. `.env` and `secrets/` were never opened, read, printed,
+grepped, hashed or copied; no Redis URL with credentials, connection string,
+password, token, email body, subject, sender or address appears here or in any
+log. The compose web binding stayed `127.0.0.1:${WEB_PORT:-3000}:3000`; `db`,
+`worker` and `queue-worker` publish no ports. Nothing was committed or staged.
+
+**Baseline deviation.** The prompt expected an uncommitted task-8 set at HEAD
+`cb37b9c`; actual HEAD was `5db735d` ("Implement task 8 security and code review
+fixes") with only `prompts/task-9.md` untracked. The task-8 fixes are therefore
+already committed and were treated as the current state. No task-8 file was
+reverted or edited. `REVIEW.md` had no open BLOCKER/SHOULD FIX, so task 9 was not
+blocked.
+
+**Files touched**
+
+- Created: `worker/src/worker/{queue,consumer}.py`,
+  `worker/tests/{test_queue,test_consumer,test_cli}.py`,
+  `web/src/server/sync/{client,status,client.test,status.test}.ts`,
+  `web/src/server/trpc/routers/sync.ts`,
+  `web/src/components/sync/SyncNowPanel.tsx`.
+- Edited: `worker/src/worker/{config,run,cli}.py`, `worker/requirements.txt`,
+  `worker/tests/test_run.py` (one `run_queue` delegation test), `docker-compose.yml`,
+  `.env.example`, `SPEC.md` (only §4, §9, §11, §13), `README.md`
+  (short "Manual sync (optional)" subsection), `web/src/server/trpc/contracts.ts`,
+  `web/src/server/trpc/root.ts`, `web/src/app/emails/page.tsx`,
+  `web/package.json`, `web/package-lock.json`, this file.
+- Unchanged: `web/src/server/db/schema.ts`, `web/drizzle/`, worker SQL,
+  `pipeline.py`, `db.py`, `scheduler.py`, Gmail/Ollama/extractor/filter/link/models/
+  logging_setup modules, every existing job/email procedure, existing test fixtures
+  and `REVIEW.md`. No table, migration, `runs` table, `emails.list` implementation,
+  Gmail send/compose path or live batch was added. No Dockerfile, `.dockerignore`,
+  `web/src/lib/**`, jobs/board components or v1 binding was changed.
+
+**Contract and behaviour**
+
+- Keys: `jobtracker:sync:requests` (list of
+  `{"request_id":"<uuid>","requested_at":"<ISO-8601>"}`),
+  `jobtracker:sync:queued` (marker, `NX EX 600`, deleted by the consumer on take),
+  `jobtracker:sync:status` (hash). The only values stored are a request id, timestamps,
+  counts, a state, the pipeline `run_id` and an exception class name.
+- State machine: `idle` → `queued` (web request) → `running` (consumer) → `done`
+  or `failed`. `sync.request` checks the marker first; a second pending click returns
+  `already_queued` and writes nothing. Any Redis error cleans the marker best-effort
+  and returns `redis_unavailable` (never a 500 or error text). `sync.status` reports
+  `available: false` when Redis cannot be reached and `status: null` for malformed or
+  unknown hashes; the zod output schemas are strict.
+- Consumer: one `run_batch` per request, at most 3 attempts on a run-level or
+  unexpected exception with injected backoff (default 5 s / 30 s, capped at 30 s);
+  only exception class names are logged/stored. Redis outages back off, keep the
+  process alive and never run a batch. SIGTERM sets the stop event, the previous
+  handler is restored and the queue is closed in `finally`. Per-email retries are
+  still the pipeline's `attempts < 3` ledger; no second retry mechanism was added.
+- The web client is lazy, has a 2 s connect/socket timeout, `reconnectStrategy: false`,
+  resets the cached client after a failure, and accepts an injected factory for tests.
+  The UI polls `sync.status` every 10 s, invalidates it after a request, and disables
+  the button while pending or `queued`/`running`.
+- Deviation: `backoff_seconds` is typed `Sequence[float]` instead of a fixed tuple so
+  tests can inject short waits; the default and behaviour are unchanged. Because the
+  UI disables a pending button, the "second click while queued" smoke check was made
+  directly against the `sync.request` tRPC endpoint (same procedure the button calls).
+
+**Verification — every command and exact result**
+
+| Command | Result |
+|---|---|
+| `git status --short`; `git --no-pager log --oneline -10` | only `?? prompts/task-9.md`; HEAD `5db735d` (task 8 already committed) |
+| `docker build -t job-tracker-worker ./worker` | pass (rebuilt after dependency/edit changes) |
+| `docker run --rm --entrypoint pip job-tracker-worker index versions redis` | latest `8.2.0`; pinned as `redis==8.2.0` |
+| `docker run --rm job-tracker-worker pytest` | pass — **161 passed, 11 skipped** (opt-in DB cases) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass — 35 files already formatted |
+| web npm temp-dir resolution (`npm install redis@latest --save` in builder image) | `redis@6.4.0`, written to both manifests; temp dir deleted |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (also runs `next build`) |
+| `docker run --rm job-tracker-web-builder npm test` | pass — **84 passed (13 files)**; pre-existing non-fatal Vite config warning |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass (only `next lint` deprecation warning) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker compose config --services` | `db`, `migrate`, `web`, `worker` |
+| `docker compose --profile queue config --services` | `db`, `migrate`, `redis`, `queue-worker`, `web`, `worker` |
+| `docker compose config --quiet`; `docker compose --profile queue config --quiet` | both pass (no output) |
+| `docker compose build web`; `docker compose up -d db migrate web`; `docker compose ps -a migrate` | pass; `Exited (0)` |
+| `GET /api/trpc/meta.health` from browser | 200 `{"result":{"data":{"status":"ok",...}}}` |
+| `docker compose --profile queue up -d redis`; `redis-cli ping` | pass — `PONG` (first immediate attempt refused before health; retried after healthy) |
+| browser `/emails`, profile off | rendered; "Queue unavailable — the scheduled sync still runs"; `emails.list` placeholder; 0 console errors |
+| browser **Sync now** click ×1 | "Sync requested", button disabled, state `queued`; `LLEN` = `1`; hash fields only `state`, `requestId`, `queuedAt` |
+| `sync.request` while queued (API form of the second click) | `already_queued`; `LLEN` still `1` |
+| `docker compose --profile queue stop redis`; browser click again | "Queue unavailable — the scheduled sync still runs"; `sync.request` 200 `redis_unavailable`; 0 console errors; page still rendered |
+| cleanup | `DEL jobtracker:sync:requests jobtracker:sync:queued jobtracker:sync:status` → `3`; Redis stopped; `db`/`migrate`/`web` left running as found |
+
+**Explicitly not run**
+
+- No `queue-worker` or `worker` compose service, live Gmail batch, Ollama call, real
+  mailbox or `secrets/` mount: both services bind `secrets/` and would read the owner's
+  mailbox. Fake-batch consumer tests are the proof.
+- No live queue batch: no consumer was started against real Redis; the only Redis used
+  was the profile smoke with a status hash and one synthetic request id.
+- No schema/migration verification beyond confirming the files are unchanged; no
+  `docker compose down -v`, no unrelated container changes, no full `docker compose config`.
+- No `emails.list` implementation or verification; no `docker compose exec db env`.
+
+**Resolved versions:** `worker redis 8.2.0` (`worker/requirements.txt`),
+`web redis 6.4.0` (`web/package-lock.json`); both recorded in the table above.
+Nothing was committed and no `.env`/`secrets/` value was read or printed.
 
 ---
 
@@ -289,7 +402,7 @@ task before the previous one's definition of done is met.
 - **Done when:** a fresh clone with only `.env` + `secrets/` can start the stack, and no
   secret, token or email body appears in any image layer, log line or git object.
 
-### [ ] 9. (later) redis queue + "Sync now" button
+### [x] 9. (later) redis queue + "Sync now" button
 
 - **Inputs:** tasks 4, 7; `redis` service behind profile `queue`.
 - **Do:** enable the profile, add a queue client, enqueue on demand from `web`, worker
@@ -341,6 +454,15 @@ task before the previous one's definition of done is met.
   deterministic guard could drop invented dates but could neither repair dates misassigned
   to the wrong job nor recover omitted ones. `jobs.posted_date` stays nullable and unused
   until a deterministic parser exists (SPEC decision 27).
+- **Manual and scheduled batches can collide.** With both the `queue` profile and the
+  scheduled worker running, a manual request and a scheduled batch may overlap. No
+  cross-process lock was added: the pipeline's dedupe keys and ledger make a collision
+  harmless (accepted for task 9).
+- **Profile-off sync panel is unavailable.** Redis stays behind the `queue` profile, so
+  without that profile the "Sync now" button reports "Queue unavailable — the scheduled
+  sync still runs". All v1 pages still render.
+- **`emails.list` is still unimplemented.** `/emails` shows the sync panel and a placeholder;
+  no processed-email ledger rows are listed (no body, subject or sender is ever fetched).
 
 ## Resolved versions
 
@@ -360,6 +482,8 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 | tailwindcss | 4.3.5 | `web/package-lock.json` |
 | typescript | 5.9.3 | `web/package-lock.json` |
 | vitest | 5.1.2 | `web/package-lock.json` (resolved 2026-11-29) |
+| redis (worker, Python) | 8.2.0 | `worker/requirements.txt` (resolved via `pip index versions redis` in the worker image) |
+| redis (web, Node) | 6.4.0 | `web/package-lock.json` (resolved 2026-11-30) |
 
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /

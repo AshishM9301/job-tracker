@@ -52,6 +52,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       NODE_ENV: production
     ports:
       - "127.0.0.1:${WEB_PORT:-3000}:3000"
@@ -90,7 +91,39 @@ services:
     networks:
       - internal
 
-  # Optional, unused in v1. Start with: docker compose --profile queue up
+  # Optional manual-sync consumer. Enabled only with the "queue" profile.
+  queue-worker:
+    build:
+      context: ./worker
+    profiles: ["queue"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+      SYNC_INTERVAL_HOURS: ${SYNC_INTERVAL_HOURS:-3}
+      GMAIL_CREDENTIALS_FILE: /secrets/credentials.json
+      GMAIL_TOKEN_FILE: /secrets/token.json
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    command: ["python", "-m", "worker", "--queue"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./secrets/credentials.json:/secrets/credentials.json:ro
+      - ./secrets/token.json:/secrets/token.json:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - internal
+
+  # Optional, unused by the v1 scheduled worker. Start with: docker compose --profile queue up redis
   redis:
     image: redis:7-alpine
     profiles: ["queue"]

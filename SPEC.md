@@ -132,9 +132,13 @@ Every message is isolated. Invalid LLM output after the repair retry marks that 
 | `migrate` | `./web` target `migrate`   | `db` healthy                                 | none                   | one-shot `drizzle-kit migrate`, `restart: "no"` |
 | `web`     | `./web` target `runner`    | `migrate` completed successfully, `db` healthy | `127.0.0.1:${WEB_PORT:-3000}:3000` | standalone Next.js build |
 | `worker`  | `./worker`                 | `migrate` completed successfully, `db` healthy | none                   | `extra_hosts: host.docker.internal:host-gateway`, read-only secrets |
-| `redis`   | `redis:7-alpine`           | —                                            | none                   | `profiles: ["queue"]`, unused in v1 |
+| `redis`   | `redis:7-alpine`           | —                                            | none                   | `profiles: ["queue"]`; unused by the scheduled worker |
+| `queue-worker` | `./worker`           | `redis` healthy, `migrate` completed, `db` healthy | none               | `profiles: ["queue"]`, `python -m worker --queue`, read-only secrets |
 
 - Networks: one user-defined bridge network `internal`.
+- `web` receives `REDIS_URL` but never depends on `redis`; with the profile off the sync panel
+  reports the queue as unavailable and every v1 page still serves. `db`, `worker` and
+  `queue-worker` publish no ports; `web` stays bound to `127.0.0.1:${WEB_PORT:-3000}:3000`.
 - Volumes: `pgdata` (required), `redisdata` (queue profile only).
 - All services read `.env` via `env_file`.
 - `db` is reachable as host `db:5432` inside the network.
@@ -420,6 +424,8 @@ All procedures are `publicProcedure` in v1 (localhost only). Every input and out
 | `jobs.stats` | `{}` | `{ total: number, byStatus: Record<JobStatus, number> }` |
 | `jobs.exportCsv` | same filter object as `jobs.list` without `limit`/`cursor` | `{ filename: string, csv: string }` |
 | `emails.list` | `{ status?: 'ok'\|'skipped'\|'failed', limit?: 1..200, cursor?: string }` | `{ items: { emailId, status, error, processedAt }[], nextCursor: string \| null }` |
+| `sync.request` | none | `{ queued: boolean, reason: 'queued'\|'already_queued'\|'redis_unavailable', requestId: string \| null }` |
+| `sync.status` | none | `{ available: boolean, status: SyncStatus \| null }` |
 | `meta.health` | `{}` | `{ status: 'ok', time: string }` |
 | `meta.enums` | `{}` | `{ statuses: JobStatus[], sources: string[] }` |
 
@@ -429,6 +435,13 @@ Behaviour notes (to implement in later tasks):
 - `jobs.updateStatus` runs in a transaction: update `jobs.status`/`updated_at`/`applied_at`, then insert `status_history` only if the status actually changed. `history: null` means the requested status equalled the current status, so no row was written and `updated_at`/`applied_at` were left untouched. `applied_at` is set only on the first transition into `applied` and is never cleared.
 - `jobs.exportCsv` returns the CSV as a string (bounded by a 5 000-row guard); the browser triggers the download.
 - `emails.list` exposes IDs and statuses only. No subject, sender, or body ever.
+- `sync.request` sets `jobtracker:sync:queued` with `NX EX 600`, writes the queued status, then
+  pushes one JSON request; an existing marker returns `already_queued` and any Redis failure is
+  the normal result `redis_unavailable` (the marker is removed best-effort).
+- `sync.status` mirrors the status hash with camelCase fields; `state` is
+  `idle | queued | running | done | failed`, counts are non-negative integers, and timestamps
+  and `lastErrorClass` are nullable. Malformed hashes produce `status: null`. The only values
+  stored are ids, timestamps, counts, state, `run_id` and an exception class name.
 - Errors use `TRPCError` with `BAD_REQUEST` (validation), `NOT_FOUND`, `INTERNAL_SERVER_ERROR`.
 
 ---
@@ -463,7 +476,7 @@ Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook ove
 | `GMAIL_TOKEN_FILE` | worker | `/secrets/token.json` | read-only mount |
 | `LOG_LEVEL` | worker, web | `INFO` | |
 | `WEB_PORT` | web | `3000` | bound to `127.0.0.1` |
-| `REDIS_URL` | (future) | `redis://redis:6379/0` | unused in v1 |
+| `REDIS_URL` | web, queue-worker | `redis://redis:6379/0` | only used with the `queue` profile; the scheduled worker never reads it |
 
 `.env` is gitignored; `.env.example` is committed with placeholder values.
 
@@ -505,5 +518,8 @@ Each entry: decision → why.
 
 ## 13. Later phases (not in v1)
 
-- Task 9: enable the `queue` profile; Redis-backed "Sync now" (`web` enqueues, worker consumes), per-email retry with backoff, run status in the UI.
+- Task 9: done — the `queue` profile adds `redis` and `queue-worker`; "Sync now" enqueues one
+  manual batch, the consumer retries run-level failures up to three times with bounded backoff,
+  and the UI polls run status. Per-email retries remain the pipeline's `attempts < 3` ledger;
+  manual and scheduled batches may collide, which pipeline idempotency makes harmless.
 - Task 10: `gmail.compose` drafts for applications. Separate scope, separate token, explicit user action, human presses send. `jobs.draft_id` already exists for this.

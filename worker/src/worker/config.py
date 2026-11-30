@@ -13,6 +13,7 @@ from dataclasses import dataclass
 DEFAULT_OLLAMA_URL = "http://host.docker.internal:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 MIN_SYNC_INTERVAL_HOURS = 0.25
+DEFAULT_REDIS_URL = "redis://redis:6379/0"
 
 
 def _required(name: str) -> str:
@@ -37,6 +38,7 @@ class Settings:
     gmail_token_file: str
     gmail_lookback_days: int
     log_level: str
+    redis_url: str = DEFAULT_REDIS_URL
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -67,4 +69,5 @@ class Settings:
             gmail_token_file=_optional("GMAIL_TOKEN_FILE", "/secrets/token.json"),
             gmail_lookback_days=lookback,
             log_level=_optional("LOG_LEVEL", "INFO").upper(),
+            redis_url=_optional("REDIS_URL", DEFAULT_REDIS_URL),
         )

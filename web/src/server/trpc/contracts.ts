@@ -155,6 +155,52 @@ export const emailListOutputSchema = z.object({
   nextCursor: z.string().nullable(),
 });
 
+/** Manual sync (task 9). Only ids, timestamps, counts, state and class names. */
+const syncIsoStringSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}T/, "expected ISO-8601 timestamp")
+  .refine((value) => Number.isFinite(Date.parse(value)), "expected ISO-8601 timestamp");
+
+const syncCountSchema = z.number().int().nonnegative();
+
+export const syncStateSchema = z.enum(["idle", "queued", "running", "done", "failed"]);
+export type SyncState = z.infer<typeof syncStateSchema>;
+
+export const syncStatusSchema = z
+  .object({
+    state: syncStateSchema,
+    requestId: z.string().max(100).nullable(),
+    queuedAt: syncIsoStringSchema.nullable(),
+    startedAt: syncIsoStringSchema.nullable(),
+    finishedAt: syncIsoStringSchema.nullable(),
+    runId: z.string().max(100).nullable(),
+    fetched: syncCountSchema,
+    retried: syncCountSchema,
+    skippedByFilter: syncCountSchema,
+    skippedByLlm: syncCountSchema,
+    llmFailed: syncCountSchema,
+    jobsInserted: syncCountSchema,
+    jobsUpdated: syncCountSchema,
+    lastErrorClass: z.string().max(200).nullable(),
+  })
+  .strict();
+export type SyncStatus = z.infer<typeof syncStatusSchema>;
+
+export const syncRequestOutputSchema = z
+  .object({
+    queued: z.boolean(),
+    reason: z.enum(["queued", "already_queued", "redis_unavailable"]),
+    requestId: z.string().nullable(),
+  })
+  .strict();
+
+export type SyncRequestOutput = z.infer<typeof syncRequestOutputSchema>;
+
+export const syncStatusOutputSchema = z
+  .object({ available: z.boolean(), status: syncStatusSchema.nullable() })
+  .strict();
+export type SyncStatusOutput = z.infer<typeof syncStatusOutputSchema>;
+
 export const metaHealthOutputSchema = z.object({
   status: z.literal("ok"),
   time: z.string(),

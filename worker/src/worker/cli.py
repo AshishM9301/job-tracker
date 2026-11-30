@@ -8,15 +8,21 @@ from collections.abc import Sequence
 
 from worker.config import Settings
 from worker.logging_setup import configure_logging
-from worker.run import run_once, run_scheduler
+from worker.run import run_once, run_queue, run_scheduler
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="worker", description="Job Tracker email worker")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--once",
         action="store_true",
         help="run a single batch and exit (default: run on a schedule)",
+    )
+    modes.add_argument(
+        "--queue",
+        action="store_true",
+        help="consume manual sync requests from Redis (queue profile)",
     )
     return parser
 
@@ -33,7 +39,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(settings.log_level)
 
     try:
-        return run_once(settings) if args.once else run_scheduler(settings)
+        if args.queue:
+            return run_queue(settings)
+        if args.once:
+            return run_once(settings)
+        return run_scheduler(settings)
     except KeyboardInterrupt:
         return 130
 
