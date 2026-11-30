@@ -2,17 +2,17 @@
 
 ## Current status
 
-**Tasks 1–6 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–7 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page. `jobs.list`, `jobs.stats`,
 `jobs.exportCsv`, `jobs.byId`, `jobs.update` and `jobs.updateStatus` are implemented
 over real Postgres data; status changes append exactly one history row and set
 `applied_at` on the first `applied` transition. The extractor, Gmail client, cheap
-filter, link normalization and worker pipeline are implemented and covered by
-offline and opt-in DB tests. The scheduler remains a task-7 stub; live Gmail access
-is still pending owner action.
+filter, link normalization, worker pipeline and scheduler are implemented and
+covered by offline and opt-in DB tests. Live Gmail access is still pending owner
+action.
 
-Next action: **Task 7 — scheduling + CSV export.**
+Next action: **Task 8 — security and code review.**
 
 ---
 
@@ -87,6 +87,57 @@ checkbox stays checked because every check passed.
 | `/?limit=25`: throttled Next/Previous while "Updating…" | not run — not enough rows (0 jobs after cleanup; fewer than 26). `derivePaginationState` unit test covers the state. |
 
 NOTE items 3–5 (task 6) and 4–9 (task 5) remain optional and were not fixed.
+
+---
+
+## Review fix — year-zero cursors
+
+`REVIEW.md` SHOULD FIX 1 (the only open finding; no BLOCKER) is fixed. The check
+image was rebuilt after the edits and every check ran in the existing
+`job-tracker-web-builder` container. No host Node toolchain, database or web
+server was used; `.env` was never read or printed, `secrets/` was untouched, and
+nothing was committed. No manual browser or DB check was claimed or run — this
+is pure cursor validation.
+
+**Files touched:** `web/src/server/jobs/cursor.ts`,
+`web/src/server/jobs/cursor.test.ts`, this file. No other file was edited:
+`filters.ts`, contracts, router, queries, schema, migrations, manifests, worker,
+compose, Dockerfile, `.env` and `secrets/` are untouched; no new dependencies.
+
+**Change**
+
+- `isValidTimestamp` now returns false when `year < 1`, so `0000-...` timestamps
+  fail before reaching `$1::timestamptz`. The existing calendar/time checks and
+  `Date` round-trip check are unchanged.
+- `dateValue` keeps the `parseDateOnly` check and adds a refine after
+  `.nullable()` accepting only `null` or a four-digit year >= 1, so `0000-...`
+  posted dates fail before `$1::date`.
+
+**Regression tests** (in `cursor.test.ts`)
+
+- `0000-01-01T00:00:00.000000Z` and `0000-12-31T23:59:59.999999Z` for
+  `created_at` → `BAD_REQUEST` via `decodeCursor`; `encodeCursor` rejects the
+  same payloads.
+- `0000-01-01` and `0000-12-31` for `posted_date` → `BAD_REQUEST` via
+  `decodeCursor`; `encodeCursor` rejects the same payloads.
+- Year-one boundary: `0001-01-01T00:00:00.000000Z` and `0001-01-01` round-trip
+  through `encodeCursor`/`decodeCursor`, so the fix is not over-strict.
+- Existing impossible-date, mixed-case and leap-day tests still pass.
+
+**Verification**
+
+| Command | Result |
+|---|---|
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (build runs `next build`) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — only the `next lint` deprecation warning |
+| `docker run --rm job-tracker-web-builder npm test` | 75 passed (11 files; 73 before, +2 new) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+
+`vitest run` still prints the pre-existing non-fatal Vite native-config warning.
+Task 7 remains **blocked** until this fix passes; with this green run it becomes
+the next task. It is not marked checked, and tasks 1–6 stay complete. `REVIEW.md`
+NOTE items 2–5 were not touched.
 
 ---
 
@@ -204,7 +255,7 @@ task before the previous one's definition of done is met.
 - **Done when:** dragging a card updates `jobs.status` and appends exactly one history
   row; a no-op drop appends none; the timeline renders in `changed_at` order.
 
-### [ ] 7. scheduling + CSV export
+### [x] 7. scheduling + CSV export
 
 - **Inputs:** task 4, `jobs.exportCsv`.
 - **Do:** implement `scheduler.py` (APScheduler, interval from env, run-on-start,
@@ -309,6 +360,116 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 7 (scheduler + CSV re-verification)
+
+All worker checks ran in the `job-tracker-worker` image built from `./worker` with
+plain `docker run` (no `secrets/` bind mounts, no `docker compose config`, no
+`docker compose exec db env`). `.env` was never read or printed, `secrets/` was
+untouched, and nothing was committed. `.env` values and connection strings are not
+reproduced here.
+
+**Files touched**
+
+- Created: `worker/tests/test_scheduler.py`.
+- Edited: `worker/src/worker/scheduler.py`, `worker/src/worker/run.py`,
+  `worker/tests/test_run.py` (delegation test only), this file.
+- Untouched: `run_once` (body and exit codes unchanged), `pipeline.py`, `db.py`,
+  `gmail_client.py`, `ollama_client.py`, `extractor.py`, `cli.py`,
+  `logging_setup.py`, `__main__.py`, every test fixture, `SPEC.md`, `REVIEW.md`,
+  `schema.ts`, `drizzle/`, `contracts.ts`, the tRPC routers, all web source files,
+  `package.json`, `package-lock.json`, `docker-compose.yml` and both Dockerfiles.
+- Verify-only inspection: `worker/Dockerfile` already ends with
+  `CMD ["python", "-m", "worker"]`; `docker-compose.yml` already supplies
+  `SYNC_INTERVAL_HOURS` and `restart: unless-stopped` with no worker `ports:`;
+  `worker/requirements.txt` already pins `APScheduler==3.10.4`;
+  `worker/src/worker/config.py` already parses `SYNC_INTERVAL_HOURS` as a positive
+  float. No change was needed.
+
+**Scheduler contract**
+
+One interval job, id `gmail-sync`, `IntervalTrigger(hours=SYNC_INTERVAL_HOURS)`
+(0.25 h = 900 s), `max_instances=1`, `coalesce=True`, `misfire_grace_time=300`.
+Startup batch runs synchronously before `scheduler.start()`; a run-level startup
+failure logs only the exception class name, returns 1 and never starts the
+scheduler. Scheduled runs use a process-wide non-blocking lock: a held lock skips
+the run with a warning; run-level failures log the class name and keep the
+scheduler alive. SIGTERM sets the stop event; `serve` then calls
+`sched.shutdown(wait=True)`, restores the previous handler and returns 0. No bare
+`except:` or broad `except Exception`. Logs contain only job IDs, counts, signal
+numbers and exception class names — never bodies, subjects, senders, addresses or
+error text.
+
+**Fake-batch tests added**
+
+`worker/tests/test_scheduler.py` uses only injected callables: configuration
+(one `gmail-sync` job, 900 s interval and the three job flags), run-on-start then
+again after an injected `IntervalTrigger(seconds=0.05)` (batch sets the stop event
+on its second call), three parametrized startup failures
+(`OllamaUnavailableError`, `GmailAuthError`, `psycopg.OperationalError`), overlap
+lock (manually held `_batch_lock`), privacy on a scheduled `GmailTransientError`
+(class name logged, marker text absent) and SIGTERM via `_make_stop_handler`.
+`worker/tests/test_run.py` adds one test asserting `run_scheduler(settings)`
+delegates to `worker.scheduler.serve`. No network, database, Gmail, Ollama,
+`secrets/`, real mailbox or real 15-minute sleep; no new test dependency.
+
+**Verification**
+
+| Check | Result |
+|---|---|
+| `docker build -t job-tracker-worker ./worker` | pass (rebuilt after each edit) |
+| `docker run --rm job-tracker-worker pytest` | pass: 124 passed, 11 skipped |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass |
+| scheduler container smoke (900 s / job flags) | pass (`scheduler config ok`) |
+| `docker run --rm job-tracker-web-builder npm test` | pass: 75 passed (11 files) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass (only `next lint` deprecation warning) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+
+The 11 skips are the opt-in `tests/test_db.py` cases; they were not enabled. The
+web builder image was reused without a rebuild because `web/` did not change.
+
+**CSV export re-verification (no re-implementation)**
+
+Code review of `queries.ts`, `csv.ts`, `csv.test.ts` and `jobs.ts` confirmed:
+`MAX_EXPORT_ROWS = 5_000`; `.limit(MAX_EXPORT_ROWS + 1)` with `BAD_REQUEST` above
+5,000; the same `buildJobsWhere(filters)` as `jobs.list`; RFC 4180 quoting for
+comma, quote, CR and LF with CRLF line endings and a trailing CRLF;
+`csvFilename(new Date())` uses the UTC date; and the stored `jobs.link` is rendered
+unchanged with no reconstruction or tracking parameters. The 5,001-row guard was
+inspected, not exercised.
+
+Manual check: started only `db`, `migrate` and `web` (`migrate` showed
+`Exited (0)`); inserted exactly three fake rows with a per-run token, one
+`Acme, Inc. "North"` company and clean unique links. The filtered view showed
+exactly three rows. Clicking **Export CSV** produced `jobs-2026-11-30.csv`
+(matching the UTC date); `Import-Csv` returned `Count = 3`, the quoted company
+round-tripped exactly, all three stored links were unchanged with no `utm_`/`trk`,
+and the raw file had CRLF endings plus a trailing CRLF. Cleanup deleted exactly
+those three rows (`DELETE 3`) and removed the downloaded CSV. No truncate, drop or
+`down -v`.
+
+**Explicitly not run**
+
+- No live worker or Gmail batch: the compose `worker` service binds `secrets/`
+  and would read the owner's real mailbox; the fake-batch tests cover startup,
+  interval, overlap lock and SIGTERM instead.
+- No 5,001-row guard execution: inspected only, as required; it would need 5,001
+  inserted rows.
+- No Ollama- or database-dependent worker tests: opt-in, not needed for the
+  scheduler; DB cases stayed skipped.
+- No `docker compose config` or `docker compose exec db env`: would expose env
+  values.
+
+**Stale review item**
+
+`REVIEW.md` still marks the year-zero cursor finding as SHOULD FIX. That item is
+stale: the fix is already in the working tree (`web/src/server/jobs/cursor.ts`
+rejects `year < 1`, and `cursor.test.ts` covers year-zero and year-one boundaries)
+and the web suite reports 75 passing tests. No cursor file was edited for task 7.
 
 ---
 

@@ -33,6 +33,7 @@ function isValidTimestamp(value: string): boolean {
   const match = TIMESTAMP_PATTERN.exec(value);
   if (!match) return false;
   const year = Number(match[1]);
+  if (year < 1) return false;
   const month = Number(match[2]);
   const day = Number(match[3]);
   const hour = Number(match[4]);
@@ -57,7 +58,11 @@ const timestampValue = z.string().refine(isValidTimestamp, "Invalid timestamp");
 const dateValue = z
   .string()
   .refine((value) => parseDateOnly(value) !== null, "Invalid date")
-  .nullable();
+  .nullable()
+  .refine(
+    (value) => value === null || Number(value.slice(0, 4)) >= 1,
+    "Invalid date",
+  );
 const lowerCaseValue = z.string().refine((value) => value === value.toLowerCase(), "Cursor value must be lowercase");
 const baseFields = { v: z.literal(1), dir: z.enum(JOB_SORT_DIRECTIONS), id: z.string().uuid() };
 

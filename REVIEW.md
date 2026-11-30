@@ -1,77 +1,73 @@
-# Review — uncommitted fixes since fa95571
+# Review — uncommitted fix-2 + task-7 changes
 
-Scope: the task-6 board + task-5 pagination fixes. Read-only; no docker/node/
-npm/pip commands were run, so NOTES.md's typecheck/lint/build/73-test/manual
-results are unverified. By inspection the diff adds 23 cases (9 board, 4
-pagination, 10 cursor), matching the 50 + 23 claim.
+Scope: the year-zero cursor fix and the task-7 scheduler changes, uncommitted
+since `2e738c2`. The task-6 board + task-5 pagination fixes are committed at
+`2e738c2`; the five findings in the previous review are closed. Read-only review:
+no docker/node/npm/pip commands were run, so NOTES.md's 75/124-test, ruff,
+typecheck, lint, build and CSV-manual results are unverified. The 5,001-row
+export guard was inspected only.
 
 ## BLOCKER
-None. The five prior findings are addressed for the cases named in the fix
-prompt; the cursor-validation class has one residual edge (SHOULD FIX 1).
-- Optimistic move: `planOptimisticMove` (`web/src/lib/board.ts` 41-56) returns
-  null without source/target data; `BoardView.onMutate` (51-65) writes only when
-  the plan exists; the target-undefined case is tested.
-- Drop guard: `canDropOnColumn` (`board.ts` 59-65) is used by
-  `BoardColumn.handleDrop` (54-61); null/same/disabled cases are tested.
-- Stale cursor: `derivePaginationState` (`web/src/lib/pagination.ts` 18-26) and
-  `JobsView` (62-68, 141-154) hide the cursor and disable navigation while
-  placeholder/fetching; four helper tests.
-- Cursor validation: `cursor.ts` 28-70 adds a UTC calendar check,
-  `parseDateOnly` for posted_date, and lowercase company/title; tests cover
-  impossible values and a leap day.
-- Predicate tests: `cursor.test.ts` 165-230 asserts SQL branches, id
-  tiebreakers, the posted_date NULL tail, and bound params via `PgDialect`.
+None.
+- Year-zero is rejected before SQL: `isValidTimestamp` returns false for
+  `year < 1` (`web/src/server/jobs/cursor.ts` 34-36) and `dateValue` accepts only
+  null or a four-digit year >= 1 (58-65). `decodeCursor` and `encodeCursor` both
+  reject `0000-...`, and year 1 round-trips (`cursor.test.ts` 164-191). No
+  crafted cursor reaches `$1::date` / `$1::timestamptz`.
+- Scheduler matches SPEC §7.3 and task-7 §5: one `gmail-sync` `IntervalTrigger`
+  job with `max_instances=1`, `coalesce=True`, `misfire_grace_time=300`
+  (`worker/src/worker/scheduler.py` 43-61); startup batch before
+  `scheduler.start()`; non-blocking process lock (29-40); run-level failures log
+  the class name only; SIGTERM sets the stop event and `shutdown(wait=True)` runs
+  in `finally` (72-106); `run_scheduler` delegates (`worker/src/worker/run.py`
+  38-40). `run_once` is unchanged.
+- Prior findings 1-5 (optimistic target guard, drop guard, stale cursor,
+  cursor validation, predicate SQL tests) are resolved in `2e738c2`.
 
 ## SHOULD FIX
-1. **Year-zero cursors still reach Postgres.** `web/src/server/jobs/cursor.ts`
-   `isValidTimestamp` (32-54) and `dateValue` (57-60) accept `0000-...` because
-   JS `Date` supports year 0. Postgres has no year zero and rejects direct
-   date/timestamptz input, so a crafted cursor passes `decodeCursor` and fails
-   at `$1::date`/`$1::timestamptz` (a 500, not BAD_REQUEST). Fix: return false
-   when `year < 1` in `isValidTimestamp`, and after `.nullable()` add a refine
-   accepting null or `Number(value.slice(0, 4)) >= 1` for the posted_date value;
-   add `0000-...` cases to `cursor.test.ts`.
+None.
 
 ## NOTE
-2. **Lowercase guard assumes JS and Postgres agree.** `cursor.ts` line 61
-   checks `value === value.toLowerCase()`, while `cursorExpression` (86-89)
-   generates company/title values with Postgres `lower()`. Locale-specific
-   Unicode can differ, so a server-generated cursor could be rejected by
-   `encodeCursor`. Unverified for this DB; if confirmed, validate against the
-   SQL-generated value or drop the JS-only check.
-3. **Pre-fetch double-clicks can corrupt the cursor stack.** `JobsView`
-   `handleNext`/`handlePrevious` (141-154) rely on `isFetching` to block; before
-   the route/query starts, a rapid double-click can push/pop `cursorStack`
-   twice (e.g. double Previous loses the page-1 entry). Add a local navigation
-   lock or disable the buttons immediately on click.
-4. **Order-by and posted_date asc are not behavior-tested.**
-   `cursor.test.ts` 165-230 tests predicates but not `orderByFor`
-   (`cursor.ts` 125-130); the posted_date NULL-tail predicate is only correct
-   with `NULLS LAST` and the same id direction, and a regression there would
-   pass. Add order-by assertions and a posted_date asc case, or a DB-backed
-   page test.
-5. **Known task-6 NOTEs remain optional:** `detail.ts` 12-20 reads job/history
-   in separate queries; `NotesEditor.tsx` 50-53/95-101 can queue a duplicate
-   blur save; no committed test covers `updateStatus` transaction semantics or
-   `getJobById`. Task-5 NOTE #8 (cursorStack vs browser history) also remains.
-   The fix prompt explicitly left these untouched.
+1. **Unexpected scheduled exceptions bypass the class-name-only guard.**
+   `_run_scheduled` catches only `RUN_LEVEL_ERRORS` (`scheduler.py` 36); anything
+   else escapes and APScheduler's default job-error log includes the traceback
+   and exception text. Expected Gmail/Ollama/DB run-level paths are caught and
+   pipeline per-email paths are typed, so this is defense-in-depth. The task-7
+   prompt forbids a broad catch; task 8 should confirm that no unexpected path
+   can carry email content.
+2. **`SYNC_INTERVAL_HOURS` validation is looser than SPEC §11.**
+   `Settings.from_env` (`worker/src/worker/config.py` 41-47) accepts any positive
+   value, including `nan`/`inf`,
+   while SPEC §11 says min 0.25. A low value schedules more often than specified,
+   and `nan`/`inf` make `IntervalTrigger` raise from `build_scheduler`, outside
+   `serve`'s `try`. Pre-existing and outside the task-7 edit scope; task 8
+   should require a finite value >= 0.25.
+3. **Prior optional NOTEs remain open and unchanged:** JS `toLowerCase()` vs
+   Postgres `lower()` parity (`cursor.ts` 66, 91-94); a pre-fetch double-click
+   can push/pop `cursorStack` twice (`JobsView.tsx` 141-154); `orderByFor` and
+   posted_date asc are not behavior-tested; task-6 detail read / notes blur /
+   mutation tests and task-5 #8 history stack.
 
 ## Verified
-- Scope: the fix session's diff contains only the allowed fix files plus
-  `NOTES.md`; `REVIEW.md` is this review. No schema, migration, contract,
-  package, worker, compose or task-7 change.
-- Privacy/secrets: the diff contains no `.env`/`secrets/` content, email
-  bodies, subjects, addresses or new logging; no cloud call. `.gitignore` and
-  `.dockerignore` still exclude credentials; the Gmail scope is still
-  `gmail.readonly` (unchanged).
-- SQL: new predicate values are bound; tests assert `$n` params; no raw input
-  reaches SQL; no new unbounded loop (cursor <= 500, target <= 100).
-- Board/pagination: optimistic snapshot/rollback, target guard, drop guard,
-  stale-cursor guard, debounced/serialized notes and the server-ordered
-  timeline remain intact.
-- Idempotency/failure isolation: untouched by this diff; no worker or schema
-  change.
-- Tests: new cases call the real helpers/dialect, not mocks; execution is
+- Scope: fix-2 touched only `cursor.ts`, `cursor.test.ts` and `NOTES.md`; task-7
+  touched only `scheduler.py`, `run.py`, `test_run.py`, new `test_scheduler.py`
+  and `NOTES.md`. No schema, migration, contract, package, compose or other web
+  change, and no task-8/9/10 work.
+- Privacy/secrets: the diff contains no `.env`/`secrets/` content, email body,
+  subject, address or new sensitive logging. Scheduler logs contain signal
+  numbers, job IDs and exception class names only. The Gmail scope remains
+  `gmail.readonly`; the worker has no published port; ignores still cover
+  credentials and tokens.
+- SQL/idempotency: cursor values remain bound (`$n`); no new raw SQL. The batch
+  ledger and 5,000-row export guard are untouched; startup + interval runs stay
+  idempotent via the existing ledger.
+- CSV: `queries.ts` 108-139 and `csv.ts` 22-51 match task-7 §7.1: 5,000-row cap
+  with `BAD_REQUEST`, shared `buildJobsWhere`, RFC 4180 quoting with CRLF and a
+  trailing CRLF, UTC filename, stored link unchanged. The manual 3-row export is
   unverified.
+- Tests: new cursor cases exercise the real encode/decode helpers; scheduler
+  tests use fake batches only (no network, DB, Gmail or secrets), and the
+  delegation test monkeypatches `worker.scheduler.serve`. Execution of all
+  suites is unverified.
 
-FIX FIRST
+SAFE TO COMMIT

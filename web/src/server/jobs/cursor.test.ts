@@ -160,6 +160,35 @@ describe("cursor value validation", () => {
       decodeCursor(encodeCursor(payloadFor("posted_date", "desc", date)), "posted_date", "desc").value,
     ).toBe(date);
   });
+
+  it("rejects year-zero timestamps and dates", () => {
+    for (const value of [
+      "0000-01-01T00:00:00.000000Z",
+      "0000-12-31T23:59:59.999999Z",
+    ]) {
+      const raw = rawCursor({ v: 1, sort: "created_at", dir: "desc", id: UUID, value });
+      expectBad(() => decodeCursor(raw, "created_at", "desc"));
+      expectBad(() => encodeCursor(payloadFor("created_at", "desc", value)));
+    }
+
+    for (const value of ["0000-01-01", "0000-12-31"]) {
+      const raw = rawCursor({ v: 1, sort: "posted_date", dir: "desc", id: UUID, value });
+      expectBad(() => decodeCursor(raw, "posted_date", "desc"));
+      expectBad(() => encodeCursor(payloadFor("posted_date", "desc", value)));
+    }
+  });
+
+  it("accepts the year-one boundary", () => {
+    const timestamp = "0001-01-01T00:00:00.000000Z";
+    expect(
+      decodeCursor(encodeCursor(payloadFor("created_at", "desc", timestamp)), "created_at", "desc").value,
+    ).toBe(timestamp);
+
+    const date = "0001-01-01";
+    expect(
+      decodeCursor(encodeCursor(payloadFor("posted_date", "desc", date)), "posted_date", "desc").value,
+    ).toBe(date);
+  });
 });
 
 describe("keysetPredicate SQL", () => {

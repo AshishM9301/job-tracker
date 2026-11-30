@@ -10,6 +10,7 @@ import logging
 
 import psycopg
 
+from worker import scheduler
 from worker.config import Settings
 from worker.gmail_client import GmailError
 from worker.ollama_client import OllamaUnavailableError
@@ -32,12 +33,8 @@ def run_once(settings: Settings) -> int:
 
 
 def run_scheduler(settings: Settings) -> int:
-    """Run the scheduled loop until SIGTERM.
-
-    TODO(NOTES task 7): replace this stub with scheduler.build_scheduler(settings).
-    """
-    logger.warning("run_scheduler() is a stub: scheduling not implemented yet (NOTES.md task 7)")
-    return 0
+    """Run one batch at startup, then one per SYNC_INTERVAL_HOURS until SIGTERM."""
+    return scheduler.serve(settings)
 
 
 if __name__ == "__main__":

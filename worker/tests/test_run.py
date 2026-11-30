@@ -10,7 +10,7 @@ from worker.config import Settings
 from worker.gmail_client import GmailAuthError, GmailTransientError
 from worker.ollama_client import OllamaUnavailableError
 from worker.pipeline import BatchReport
-from worker.run import run_once
+from worker.run import run_once, run_scheduler
 
 
 def _settings() -> Settings:
@@ -51,3 +51,16 @@ def test_run_once_returns_one_on_run_level_failure(
 
     monkeypatch.setattr("worker.run.run_batch", fake_batch)
     assert run_once(_settings()) == 1
+
+
+def test_run_scheduler_delegates_to_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings()
+    received: list[Settings] = []
+
+    def fake_serve(value: Settings) -> int:
+        received.append(value)
+        return 0
+
+    monkeypatch.setattr("worker.scheduler.serve", fake_serve)
+    assert run_scheduler(settings) == 0
+    assert received == [settings]
