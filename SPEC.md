@@ -10,7 +10,7 @@ Status: **planning / skeleton**. No application logic exists yet. See `NOTES.md`
 2. **Never log email bodies, subjects, snippets or addresses.** Logs may contain Gmail message IDs, counts, durations and error classes. Error strings are truncated (500 chars) and must not embed body text.
 3. **Tests and development use fake emails only**, from `worker/tests/samples/`. This project phase must never read, request or reproduce the owner's real mailbox.
 4. **Postgres is never published to the host.** The `db` service has no `ports:` mapping. The web UI binds to `127.0.0.1` only.
-5. **Secrets exist only in `.env`, `secrets/token.json` and `secrets/credentials.json`.** All three are gitignored and dockerignored. They are never baked into an image; the worker gets them as read-only bind mounts.
+5. **Secrets exist only in `.env`, `secrets/token.json`, `secrets/credentials.json` and the opt-in `secrets/token.compose.json`.** All are gitignored and dockerignored. They are never baked into an image. The `worker` mounts the read-only token and credentials; `web` mounts only the compose token, and only when `docker-compose.drafts.yml` is used. The read-only token is never mounted into `web`.
 6. **Gmail scope is `gmail.readonly` only** in v1. No send, no modify, no compose. Draft creation (`gmail.compose`) is a separate, later, opt-in phase with its own token.
 7. **The worker is idempotent.** Re-running any batch must not create duplicate jobs or duplicate history rows. Every write is an upsert or a guarded insert.
 8. **No email is ever sent by this software in v1.** Later phases may create Gmail *drafts*; the human presses send.
@@ -396,7 +396,7 @@ APScheduler `BackgroundScheduler`, one job, `IntervalTrigger(hours=SYNC_INTERVAL
 - `token.json` contains a refresh token; treat it as a password. Both files are mounted read-only at `/secrets/…` in the worker.
 - The worker refreshes the access token in memory (`google-auth` does this automatically); it never writes the token file inside the container.
 - Missing/invalid token → clear startup error telling the user to re-run `scripts/gmail_auth.py`. No partial batch.
-- Future `gmail.compose` phase: separate token file (`secrets/token.compose.json`) and a separate opt-in script. Never widen the v1 scope.
+- `gmail.compose` (task 10) is an opt-in phase: exactly the scope `https://www.googleapis.com/auth/gmail.compose`, a separate token file (`secrets/token.compose.json`) written by the host-only `scripts/gmail_compose_auth.py`, and a read-only mount into `web` via `docker-compose.drafts.yml`. The worker keeps only `gmail.readonly`; the v1 scope is never widened. `web` refreshes the access token in memory from the compose refresh token and calls only `POST https://gmail.googleapis.com/gmail/v1/users/me/drafts`. There is no send path: a human sends the draft in Gmail.
 
 ---
 
@@ -426,6 +426,8 @@ All procedures are `publicProcedure` in v1 (localhost only). Every input and out
 | `emails.list` | `{ status?: 'ok'\|'skipped'\|'failed', limit?: 1..200, cursor?: string }` | `{ items: { emailId, status, error, processedAt }[], nextCursor: string \| null }` |
 | `sync.request` | none | `{ queued: boolean, reason: 'queued'\|'already_queued'\|'redis_unavailable', requestId: string \| null }` |
 | `sync.status` | none | `{ available: boolean, status: SyncStatus \| null }` |
+| `drafts.preview` | `{ jobId: uuid }` | `{ to: string, subject: string, body: string, available: boolean }` |
+| `drafts.create` | `{ jobId: uuid }` | `{ created: boolean, draftId: string }` |
 | `meta.health` | `{}` | `{ status: 'ok', time: string }` |
 | `meta.enums` | `{}` | `{ statuses: JobStatus[], sources: string[] }` |
 
@@ -442,7 +444,8 @@ Behaviour notes (to implement in later tasks):
   `idle | queued | running | done | failed`, counts are non-negative integers, and timestamps
   and `lastErrorClass` are nullable. Malformed hashes produce `status: null`. The only values
   stored are ids, timestamps, counts, state, `run_id` and an exception class name.
-- Errors use `TRPCError` with `BAD_REQUEST` (validation), `NOT_FOUND`, `INTERNAL_SERVER_ERROR`.
+- `drafts.preview` builds the exact preview server-side from the job's title, company, location, link and apply email; `available` is true only when the compose token file exists (existence check, no read). `drafts.create` creates at most one draft per job, records only `jobs.draft_id` via a conditional update and never touches user-owned fields. No client supplies a subject, body or recipient.
+- Errors use `TRPCError` with `BAD_REQUEST` (validation), `NOT_FOUND`, `PRECONDITION_FAILED` (compose token absent or invalid), `INTERNAL_SERVER_ERROR`.
 
 ---
 
@@ -452,11 +455,11 @@ Behaviour notes (to implement in later tasks):
 |---|---|---|
 | `/` | Jobs table (default view) | Search box, filters (status, source, company, date range), sortable columns, pagination, "Export CSV" button, row → detail |
 | `/board` | Kanban | One column per status in lifecycle order; drag-and-drop card → `jobs.updateStatus`; optimistic update + invalidate |
-| `/jobs/[id]` | Job detail | Header (title, company, link, apply email), status selector, editable notes (debounced save), timeline from `status_history`, applied date, source/email id |
+| `/jobs/[id]` | Job detail | Header (title, company, link, apply email), status selector, editable notes (debounced save), timeline from `status_history`, applied date, source/email id, opt-in "Create draft" panel with exact preview and stored-draft state |
 | `/emails` | Sync health (read-only) | Recent processed emails: id, status, error, time. Counts by status. No bodies. |
 | `/settings` | (later) | Interval display, Ollama model, links to docs. Read-only in v1. |
 
-Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook over `jobs.list`. No auth, no email sending, no Gmail actions anywhere in the UI.
+Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook over `jobs.list`. No auth and no email sending anywhere in the UI; the only Gmail action is the opt-in draft creation on the detail page, which never sends.
 
 ---
 
@@ -477,6 +480,7 @@ Shared UI: a single `JobStatusBadge`, a `FilterBar`, and a `useJobList` hook ove
 | `LOG_LEVEL` | worker, web | `INFO` | |
 | `WEB_PORT` | web | `3000` | bound to `127.0.0.1` |
 | `REDIS_URL` | web, queue-worker | `redis://redis:6379/0` | only used with the `queue` profile; the scheduled worker never reads it |
+| `GMAIL_COMPOSE_TOKEN_FILE` | web (drafts override only) | `/secrets/token.compose.json` | set by `docker-compose.drafts.yml`; never mounted into the worker or baked into an image |
 
 `.env` is gitignored; `.env.example` is committed with placeholder values.
 
@@ -522,4 +526,4 @@ Each entry: decision → why.
   manual batch, the consumer retries run-level failures up to three times with bounded backoff,
   and the UI polls run status. Per-email retries remain the pipeline's `attempts < 3` ledger;
   manual and scheduled batches may collide, which pipeline idempotency makes harmless.
-- Task 10: `gmail.compose` drafts for applications. Separate scope, separate token, explicit user action, human presses send. `jobs.draft_id` already exists for this.
+- Task 10: implemented — opt-in `gmail.compose` drafts for applications. Separate scope, separate token, web-only read-only mount via `docker-compose.drafts.yml`, server-built preview, one draft per job, `jobs.draft_id` recorded; a human presses send in Gmail. Live verification is owner action. `jobs.draft_id` already existed for this.

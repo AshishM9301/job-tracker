@@ -62,6 +62,28 @@ while the request is pending is ignored; the page polls run state, times and cou
 down the button reports "Queue unavailable — the scheduled sync still runs", and the scheduled
 worker keeps working. Without the `queue` profile, behaviour is the same v1 stack.
 
+### Gmail drafts (opt-in)
+
+Draft creation is off by default and never sends email. On the host, once, run the
+separate OAuth helper (it opens a browser and writes only `secrets/token.compose.json`):
+
+```bash
+python scripts/gmail_compose_auth.py
+```
+
+Then opt in for the `web` service only:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web
+```
+
+On a job detail page, **Create draft** shows an exact, server-built preview; **Create in
+Gmail** stores the draft and its id in `jobs.draft_id`, and a human sends it manually in
+Gmail. Without the override the panel reports "Draft creation is not configured on this
+machine." and the rest of the app is unchanged. The compose token is mounted read-only
+into `web` alone: the worker and the images never see it, and `secrets/token.json` and
+`secrets/credentials.json` stay read-only-only for the worker. There is no send path.
+
 ## Ollama on Linux (important)
 
 `host.docker.internal` is provided by the compose `extra_hosts` mapping, but Ollama must

@@ -201,6 +201,23 @@ export const syncStatusOutputSchema = z
   .strict();
 export type SyncStatusOutput = z.infer<typeof syncStatusOutputSchema>;
 
+/** Gmail drafts (task 10): input is only a job id; all text is server-built. */
+export const draftJobIdInputSchema = z.object({ jobId: uuidSchema });
+
+export const draftPreviewOutputSchema = z.object({
+  to: z.string(),
+  subject: z.string(),
+  body: z.string(),
+  available: z.boolean(),
+});
+export type DraftPreviewOutput = z.infer<typeof draftPreviewOutputSchema>;
+
+export const draftCreateOutputSchema = z.object({
+  created: z.boolean(),
+  draftId: z.string().min(1),
+});
+export type DraftCreateOutput = z.infer<typeof draftCreateOutputSchema>;
+
 export const metaHealthOutputSchema = z.object({
   status: z.literal("ok"),
   time: z.string(),

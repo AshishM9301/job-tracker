@@ -12,13 +12,17 @@ status changes append exactly one history row and set `applied_at` on the first
 worker pipeline and scheduler are implemented and covered by offline and opt-in DB
 tests. The task 8 security review is complete and every check is green. Task 9 adds
 the optional Redis queue, the "Sync now" action, a bounded-retry consumer and run
-status in the UI; all worker/web/compose checks are green. Live Gmail access is still
-pending owner action.
+status in the UI; all worker/web/compose checks are green.
 
-Task 10 (Gmail drafts) remains later and unchecked.
+Task 10 (opt-in Gmail drafts) is **implemented and verified offline**: separate
+compose scope/token, server-built preview, one draft per job stored in `jobs.draft_id`,
+and no send path. Its checkbox stays unchecked because the live draft must be created
+and reviewed by the owner. Live read-only Gmail access is still pending owner action.
 
-Next action: **none in this session** — live Gmail OAuth needs owner action before
-any real batch; only task 10 remains.
+Next action: **owner action** — run `python scripts/gmail_compose_auth.py`, opt in with
+`docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
+draft on a job detail page, and verify it appears exactly once in Gmail before sending
+manually. No automated send exists or is planned.
 
 ---
 
@@ -365,6 +369,122 @@ fixed and re-reviewed.** This session does not start task 10.
 
 ---
 
+## Session notes — task 10 (opt-in Gmail drafts)
+
+**Baseline.** HEAD `c83991e` with only the workflow prompt `prompts/task-10.md`
+modified by the owner; `REVIEW.md` verdict SAFE TO COMMIT with no open SHOULD FIX, so
+task 10 was unblocked. Nothing was reverted, staged, amended or committed.
+
+**Architecture decision.** Draft creation lives in the web app because the UI needs a
+synchronous exact preview and there is no worker HTTP channel. The preview and the
+created draft use the same server-side builder; the client sends only a job id. The
+compose token is opt-in: `docker-compose.drafts.yml` mounts
+`secrets/token.compose.json` read-only into `web` alone. The worker keeps only the
+read-only token and credentials; the compose token never reaches the worker, an image
+layer or `.env`. Without the override the base stack is unchanged and the panel reports
+that draft creation is not configured. Token refresh happens lazily on create, with
+the access token cached in memory until 60 s before expiry; the preview only checks
+file existence. The only Gmail call is `POST https://gmail.googleapis.com/gmail/v1/users/me/drafts`.
+There is no send path anywhere.
+
+**Accepted limitation.** A crash after Gmail creates the draft but before the
+conditional `jobs.draft_id` update, or two separate server processes racing on one
+job, can leave one orphan draft. The conditional update and per-job single-flight make
+the normal sequential/double-click case exactly-once; v1 is single-user/localhost.
+Recorded under Known limitations as well.
+
+**Files created**
+
+- `scripts/gmail_compose_auth.py` — host-only helper, exactly
+  `gmail.compose`, separate `secrets/token.compose.json` default, refuses to write
+  `secrets/token.json`, prints only scope/output path (or a class name on failure).
+- `docker-compose.drafts.yml` — `web`-only env var + read-only compose-token mount.
+- `web/src/lib/drafts.ts` + test — pure deterministic template builder; subject and
+  plain-text body from title/company/location/link/apply-email only; strips CR/LF and
+  control characters, validates the recipient, rejects over-long fields (subject
+  ≤ 200, body ≤ 20 000), typed `DraftInputError`; no notes/email content/ids.
+- `web/src/server/drafts/gmail.ts` + test — MIME with CRLF headers, RFC 2047 for
+  non-ASCII subjects, wrapped base64 body and unpadded base64url; lazy token read and
+  refresh with 10 s timeouts; injected `fetch`/token reader/clock; fixed-message
+  `DraftTokenError`, `DraftTransportError`, `DraftApiError`; token cache cleared
+  between tests. No token, recipient, subject or body in errors or logs.
+- `web/src/server/drafts/create.ts` + test — per-job single-flight, missing-job
+  `NOT_FOUND`, missing recipient `BAD_REQUEST`, one Gmail call, conditional
+  `draft_id` + `updated_at` update with lost-race re-read, injected dependencies.
+- `web/src/server/drafts/preview.ts` + test — same builder plus existence-only token
+  availability; `available: false` without reading the token file.
+- `web/src/server/trpc/routers/drafts.ts`,
+  `web/src/components/jobs/CreateDraftPanel.tsx`.
+
+**Files edited**
+
+- `web/src/server/trpc/contracts.ts` — added `draftJobIdInputSchema`,
+  `draftPreviewOutputSchema` (`to`, `subject`, `body`, `available`) and
+  `draftCreateOutputSchema` (`created`, `draftId`) plus types; nothing else.
+- `web/src/server/trpc/root.ts` — registered `drafts`.
+- `web/src/app/jobs/[id]/page.tsx` — renders `CreateDraftPanel` with the job id,
+  apply-email presence and stored `draftId`.
+- `.env.example`, `README.md`, `SPEC.md` (only §0.5, §8, §9, §10, §11, §13), this file.
+
+Unchanged: all `worker/**`, `pipeline.py`, the Redis queue, `jobs.*` procedures,
+`web/src/server/db/schema.ts`, `web/drizzle/`, `docker-compose.yml`, Dockerfiles,
+`.gitignore`, both `.dockerignore` files, `scripts/gmail_auth.py`, `secrets/**`,
+`REVIEW.md`, `prompts/**`, package manifests/lockfiles, the `127.0.0.1` binding and
+every v1 code path. No dependency, migration, contract beyond the two procedures,
+scope change, send path or drafting UI beyond the detail-page panel.
+
+**Contract and error mapping**
+
+- `drafts.preview({ jobId })` → `{ to, subject, body, available }` with
+  `available` true only when the compose token file exists; `drafts.create({ jobId })`
+  → `{ created, draftId }`. A second sequential create returns the stored id with
+  `created: false` and makes no Gmail call.
+- `DraftInputError` → `BAD_REQUEST`, `DraftTokenError` → `PRECONDITION_FAILED`,
+  transport/API errors → `INTERNAL_SERVER_ERROR`; logs contain only
+  `[procedure] <ErrorClass>`. No SQL, Gmail, file or token detail escapes.
+
+**Verification — every command and exact result**
+
+| Command | Result |
+|---|---|
+| `git status --short`; `git --no-pager log --oneline -10` | HEAD `c83991e`; only `M prompts/task-10.md` (owner's prompt, not edited here) |
+| `docker build -t job-tracker-worker ./worker` | pass |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (initial + final rebuild; `next build` included) |
+| `docker run --rm job-tracker-web-builder npm test` | pass — **124 passed (17 files)**; baseline 87; one initial fake-hostile-email assertion failed, test corrected, final suite green; pre-existing Vite config warning |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — no ESLint warnings/errors (only `next lint` deprecation notice) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker run --rm job-tracker-worker pytest` | pass — **173 passed, 11 skipped** (opt-in DB cases) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass — All checks passed |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass — 35 files already formatted |
+| auth helper syntax via container `ast.parse` | pass (helper never executed) |
+| `docker compose config --quiet`; `docker compose --profile queue config --quiet`; `docker compose -f docker-compose.yml -f docker-compose.drafts.yml config --quiet` | all pass (no output) |
+| `docker compose config --services` | `db`, `migrate`, `web`, `worker` |
+| `docker compose --profile queue config --services` | `db`, `migrate`, `worker`, `redis`, `queue-worker`, `web` |
+| `docker compose -f docker-compose.yml -f docker-compose.drafts.yml config --services` | `db`, `migrate`, `web`, `worker` |
+| no-send grep (`messages/send|messages\.send|drafts/send|drafts\.send|gmail\.send`) | pass — no matches in `web/src`/`worker/src` |
+| drafts-endpoint grep | one match: `web/src/server/drafts/gmail.ts` (the single constant) |
+| `docker compose build web`; `docker compose up -d db migrate web`; `docker compose ps -a migrate` | pass — `Exited (0)` |
+| `GET /api/trpc/meta.health` | 200 `ok` |
+| UI smoke (no override, no token) | temporary obviously-fake job inserted via SQL; browser detail page rendered **Create draft**; click showed the exact preview, **Create in Gmail** disabled, "Draft creation is not configured on this machine.", 0 console errors; `drafts.preview` returned `available: false`; temporary row deleted (`DELETE 1`, jobs count back to 0); `db`/`migrate`/`web` left as found |
+
+**Explicitly not run**
+
+- No auth helper execution, browser OAuth, real compose token, live Gmail API call or
+  real draft; no `worker`/`queue-worker` service, live batch, Ollama call or
+  `secrets/` access. The drafts override was validated with `config` only, never
+  started. No full `docker compose config`, no `docker compose exec db env`, no
+  `docker compose down -v`, no schema/migration verification beyond confirming the
+  files are unchanged.
+
+No `.env`/`secrets/` value was read or printed, and nothing was staged or committed.
+
+`### [x] 9` stays checked; **`### [ ] 10` stays unchecked** because the live draft
+must be created and reviewed by the owner. The implementation is complete; the only
+remaining step is that owner verification. `REVIEW.md` was not edited.
+
+---
+
 ## Review fixes — task 6 board + task 5 pagination
 
 All web checks ran in containers with the `job-tracker-web-builder` image; no host
@@ -695,6 +815,11 @@ task before the previous one's definition of done is met.
   sync still runs". All v1 pages still render.
 - **`emails.list` is still unimplemented.** `/emails` shows the sync panel and a placeholder;
   no processed-email ledger rows are listed (no body, subject or sender is ever fetched).
+- **Draft creation has a narrow crash/race window.** A crash after Gmail creates a draft
+  but before the conditional `jobs.draft_id` update, or two separate server processes
+  racing on one job, can leave one orphan draft. The conditional update and per-job
+  single-flight make the normal sequential/double-click case exactly-once; v1 is
+  single-user and localhost-only.
 
 ## Resolved versions
 

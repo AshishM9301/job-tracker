@@ -1,0 +1,10 @@
+# Opt-in override for Gmail draft creation. Never started in this session;
+# only validated with `docker compose -f ... config --quiet/--services`.
+# The compose token reaches `web` alone (read-only); the worker keeps only
+# the read-only token from the base compose file.
+services:
+  web:
+    environment:
+      GMAIL_COMPOSE_TOKEN_FILE: /secrets/token.compose.json
+    volumes:
+      - ./secrets/token.compose.json:/secrets/token.compose.json:ro
