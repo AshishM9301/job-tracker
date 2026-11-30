@@ -17,6 +17,7 @@ class FakeRedis implements SyncRedis {
   statusExists = false;
   failPush = false;
   failHSet = false;
+  failExpire = false;
   connectCalls = 0;
   setCalls = 0;
   delCalls = 0;
@@ -55,6 +56,7 @@ class FakeRedis implements SyncRedis {
   async expire(key: string, seconds: number): Promise<number> {
     this.calls.push("EXPIRE");
     this.expires.push({ key, seconds });
+    if (this.failExpire) throw new Error(FAILURE_TEXT);
     return 1;
   }
 
@@ -162,6 +164,26 @@ describe("requestSync", () => {
 
     fake.failHSet = false;
     expect((await requestSync()).reason).toBe("queued");
+  });
+
+  it("cleans marker and status when EXPIRE fails and can retry later", async () => {
+    const fake = new FakeRedis();
+    fake.failExpire = true;
+    setSyncClientFactory(() => fake);
+
+    const failed = await requestSync();
+    expect(failed).toEqual({ queued: false, reason: "redis_unavailable", requestId: null });
+    expect(JSON.stringify(failed)).not.toContain(FAILURE_TEXT);
+    expect(fake.expires).toEqual([{ key: STATUS_KEY, seconds: QUEUED_STATUS_TTL_SECONDS }]);
+    expect(fake.requests).toHaveLength(0);
+    expect(fake.delCalls).toBe(2);
+    expect(fake.deletedKeys.slice(-2)).toEqual([MARKER_KEY, STATUS_KEY]);
+    expect(fake.marker).toBe(false);
+    expect(fake.statusExists).toBe(false);
+
+    fake.failExpire = false;
+    expect((await requestSync()).reason).toBe("queued");
+    expect(fake.requests).toHaveLength(1);
   });
 
   it("does not write status or a request when already queued", async () => {

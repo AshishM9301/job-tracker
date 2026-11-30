@@ -265,6 +265,106 @@ verified fixed** and re-reviewed. This session does not start task 10.
 
 ---
 
+## Review fix — take() marker loss and required status TTL
+
+`REVIEW.md` round 2 has no BLOCKER and two open SHOULD FIX items. This session fixes
+and verifies only those two; it does not start task 10 and does not edit
+`REVIEW.md` or `prompts/task-10.md`.
+
+**Baseline deviation.** HEAD was `dd78d22` ("Enhance sync queue status handling and
+error resilience") with a clean tracked tree and only the untracked workflow prompt
+`prompts/fix-3.md`; the round-1 five-finding fix set is already committed. Nothing
+was reverted, staged, amended or committed.
+
+**Findings and fixes**
+
+1. A popped request could still be lost. In `SyncQueue.take()` the marker delete is
+   now wrapped in `try/except QueueUnavailableError`: on failure it logs
+   `type(exc).__name__` only and still returns the parsed `SyncRequest`. `BLPOP`
+   failures still raise, malformed payloads are still discarded, and nothing else
+   (`requeue`, `mark_*`, `consumer.py`, `client.ts`) changed for this finding. The
+   request is deliberately **not** re-queued in `take()`: the consumer's existing
+   `mark_running`-failure path already requeues when Redis is genuinely unavailable,
+   and re-queueing here would double-push the payload. The marker expires on its own
+   (≤ 600 s), which caps the disabled-button window; the batch proceeds normally.
+2. The status TTL was optional. `expire(key, seconds)` is now required on
+   `SyncRedis` and called unconditionally as
+   `await client.expire(STATUS_KEY, QUEUED_STATUS_TTL_SECONDS)`. The `FakeRedis` in
+   `status.test.ts` gained a no-op `expire` (the review explicitly authorised that
+   edit). `QUEUED_STATUS_TTL_SECONDS = 600`, the `DEL STATUS_KEY` before the queued
+   `HSET`, the 600 s marker `NX EX`, all three request outcomes and
+   `validateRequestOutput` are unchanged. No contract, schema or migration changed.
+
+Privacy is preserved: the only new log is a class name; no URL, payload, request id
+or error text is logged or returned.
+
+**Regression tests added (fakes only, no Redis/network/DB/secrets)**
+
+- Worker `test_queue.py`: `delete` failure during `take()` still returns the parsed
+  request with the same id/timestamp, logs only `QueueUnavailableError`, leaves
+  `pushed` empty and the remaining payload queue intact, and a following `take()` on
+  a healthy fake works. The old shared parametrization no longer expects `delete`
+  to raise, since that behaviour changed by design; sentinels stay absent.
+- Web `client.test.ts`: the happy path asserts one `EXPIRE` with
+  `{ key: STATUS_KEY, seconds: QUEUED_STATUS_TTL_SECONDS }`; a new `failExpire` fake
+  asserts `redis_unavailable` with no failure text, both keys deleted and a later
+  successful queue. The `lPush`/`hSet` failure and `already_queued` tests stay green.
+
+**Verification — every command and exact result**
+
+| Command | Result |
+|---|---|
+| `git status --short`; `git --no-pager log --oneline -10` | tracked tree clean, only `?? prompts/fix-3.md`; HEAD `dd78d22` |
+| `docker build -t job-tracker-worker ./worker` | pass (rebuilt after edits) |
+| `docker run --rm job-tracker-worker pytest` | pass — **173 passed, 11 skipped** (one old parameter case replaced by one new regression; baseline 173 passed) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass — All checks passed |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass — 35 files already formatted |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (includes `next build`) |
+| `docker run --rm job-tracker-web-builder npm test` | pass — **88 passed (13 files)**; baseline 87; pre-existing Vite config warning |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — no ESLint warnings/errors (only `next lint` deprecation notice) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker compose config --quiet`; `docker compose --profile queue config --quiet` | both pass (no output) |
+| `docker compose config --services` | `db`, `migrate`, `web`, `worker` |
+| `docker compose --profile queue config --services` | `db`, `migrate`, `worker`, `redis`, `queue-worker`, `web` |
+| `docker compose build web`; `docker compose --profile queue up -d redis`; `docker compose up -d web`; `redis-cli ping` | pass — `PONG`; `web` running, `migrate` exited 0 |
+| `POST /api/trpc/sync.request` (API form of "Sync now") | `queued: true`; `LLEN jobtracker:sync:requests` = `1`; `TTL jobtracker:sync:status` = `594` (not `-1`); `HGETALL` = only `state`/`requestId`/`queuedAt` |
+| a later `sync.request` while the marker existed | `already_queued` |
+| cleanup | `DEL jobtracker:sync:requests jobtracker:sync:queued jobtracker:sync:status` → `3`; Redis stopped again; `db`/`web` left running and `migrate` exited 0 as found |
+
+During the smoke, one POST returned `redis_unavailable` before the next POST
+succeeded; this is the pre-existing idle cached-client behaviour (round-1 NOTE 2),
+outside this scope, and it exposed no URL or error text.
+
+**Explicitly not run**
+
+- No `worker` or `queue-worker` compose service, no live Gmail/Ollama batch, no real
+  mailbox and no `secrets/` mount: both services mount `secrets/` and would read the
+  owner's mailbox. No queue consumer was started against Redis.
+- No schema/migration verification beyond confirming files are unchanged, no full
+  `docker compose config`, no `docker compose exec db env`, no `docker compose down -v`.
+
+**Files touched**
+
+- Edited: `worker/src/worker/queue.py`, `worker/tests/test_queue.py`,
+  `web/src/server/sync/client.ts`, `web/src/server/sync/client.test.ts`,
+  `web/src/server/sync/status.test.ts`, this file.
+- Unchanged: `worker/src/worker/consumer.py`, `worker/tests/test_consumer.py`,
+  `web/src/server/sync/status.ts`, `SyncNowPanel.tsx`, `emails/page.tsx`, tRPC
+  contracts/root/router, DB schema, `web/drizzle/`, worker `pipeline/db/run/config/
+  cli/scheduler` and all Gmail/Ollama/extractor/filter/link/models/logging modules,
+  `docker-compose.yml`, Dockerfiles, `.dockerignore` files, `.env.example`,
+  `README.md`, `SPEC.md`, `REVIEW.md`, `prompts/task-10.md`, package manifests,
+  lockfiles and every v1 code path. No dependency, task-10 feature or drafting UI.
+
+No `.env`/`secrets/` value was read or printed, and nothing was staged or committed.
+
+`### [x] 9` stays checked (behaviour restored, not extended) and `### [ ] 10` stays
+unchecked: **task 10 remains blocked until `REVIEW.md` SHOULD FIX 1–2 are verified
+fixed and re-reviewed.** This session does not start task 10.
+
+---
+
 ## Review fixes — task 6 board + task 5 pagination
 
 All web checks ran in containers with the `job-tracker-web-builder` image; no host

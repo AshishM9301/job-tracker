@@ -54,6 +54,10 @@ class FakeRedis implements SyncRedis {
   async del(): Promise<number> {
     return 1;
   }
+
+  async expire(): Promise<number> {
+    return 1;
+  }
 }
 
 afterEach(() => setSyncClientFactory(null));

@@ -1,75 +1,71 @@
-# Review — sync queue status/enqueue hardening (working tree vs 022e961)
+# Review — take() marker loss + required status TTL (working tree vs dd78d22)
 
-Scope: the 7 modified files (`NOTES.md`, web `sync/client{,.test}.ts`, worker
-`queue.py`, `consumer.py`, both tests); no untracked files. Read-only review: no
-docker/python/node/npm/pip was run, so every test/lint/build/smoke result recorded in
-`NOTES.md` is **unverified**. The task-9 fix prompt is `prompts/task-10.md`.
+Scope: 6 modified files (`NOTES.md`, `web/src/server/sync/{client,client.test,status.test}.ts`,
+`worker/src/worker/queue.py`, `worker/tests/test_queue.py`) plus untracked
+`prompts/fix-3.md`. Read-only review: no docker/python/node/npm/pip was run, so all
+test/lint/build/smoke results in `NOTES.md` are **unverified**.
 
 ## BLOCKER
 
-None. All five findings are substantially addressed; no privacy, secret, ledger,
-upsert, dedupe or scope regression found.
+None.
 
 ## SHOULD FIX
 
-1. **`worker/src/worker/queue.py` `take()` 99-121 — a popped request can still be
-   lost.** After `BLPOP` succeeds, `DEL MARKER_KEY` at line 120 can raise; the payload
-   is then discarded and `consumer.py` 104-108 only logs. FIX 5's `requeue` covers
-   `mark_running` failures, not this one. Fix: catch the marker-delete failure and
-   still return the parsed request (the marker expires in 600 s), or requeue before
-   re-raising. Add a test where `delete` fails and the request is still processed.
-2. **`web/src/server/sync/client.ts` 33-34,108 — the TTL is optional, not required.**
-   `client.expire?.(...)` silently skips the TTL when a client lacks the method, which
-   removes the self-healing guarantee the fix exists for; the in-repo
-   `status.test.ts` fake lacks `expire`, which is why it was made optional. Fix: make
-   `expire` required and implement it in every fake (coordinate the out-of-scope
-   `status.test.ts` edit), or throw a typed error instead of `?.`.
+None. The two open items from the previous review are correctly addressed:
+
+- `queue.py` `take()` 120-125 now guards only the marker `DEL`, logs the class name,
+  and still returns the parsed request; `BLPOP` errors still raise and malformed
+  payloads are still discarded.
+- `client.ts` 33,107 makes `expire` required and calls it unconditionally;
+  `status.test.ts` adds the no-op fake method the prompt authorised.
 
 ## NOTE
 
-1. `client.ts` 106 `DEL STATUS_KEY` can erase an in-progress batch's `running` state,
-   because `take()` already removed the marker. A second API request during a run shows
-   `queued` until `mark_done` overwrites it; data stays safe through pipeline dedupe.
-2. `consumer.py` 65 resets `outage_index` before `mark_running`, and 75-76 increments
-   it only after the backoff; repeated `mark_running` failures therefore always wait
-   `backoff_seconds[0]` (5 s) and never escalate to 30 s.
-3. `queue.py` `mark_running`/`mark_failed` issue separate `HDEL` + `HSET` + `EXPIRE`
-   calls; a crash between them leaves a partially cleared hash with no refreshed TTL.
-   A pipeline/MULTI would make each transition atomic.
-4. `consumer.py` 90: a `mark_done` failure after a successful batch escapes to the
-   outer handler; the request is consumed and the status stays `running` until TTL.
-   Data is already committed, but the panel can show a stale running state.
-5. `queue.py` `take()` 109/118 discards malformed payloads without deleting the marker,
-   so a bad request blocks the button until the 600 s marker TTL (pre-existing).
-6. Tests exercise real control flow through fakes, but none covers the `take()`
-   marker-DEL failure, web `EXPIRE` failure (`FakeRedis` only fakes `failPush`/
-   `failHSet`), `DEL STATUS_KEY` failure, or `mark_done` failure. The camelCase parity
-   test hardcodes the web field set instead of running the real `parseSyncStatus`.
-7. `client.ts` 47-55 casts node-redis to `SyncRedis`; the runtime shape of variadic
-   `del` and `expire` is unverified by tests (only `NOTES`' manual smoke). The unused
-   `validateRequestOutput` remains dead code.
-8. No test proves a requeued request followed by a second enqueue cannot double-run;
-   accepted as harmless because pipeline dedupe/ledger are unchanged, but it is
-   untested in this diff.
+1. `prompts/fix-3.md` is untracked workflow material, not application code. It
+   contains no secrets, but do not commit it with the feature (same as the earlier
+   prompt files).
+2. `queue.py` `take()` 120-125: when the marker `DEL` fails, the marker survives for
+   up to 600 s while the batch still runs. After a successful batch the status says
+   `done` but a later `sync.request` still returns `already_queued`; the panel may look
+   enabled yet do nothing. This is the accepted trade-off in the prompt, but a
+   best-effort marker delete after `mark_done`/`mark_failed` (or exposing marker state)
+   would remove the mismatch.
+3. No test covers the post-failure marker window; the new worker test proves only that
+   the payload is returned and the warning is content-free. A test asserting the fake
+   marker is still set after the failed `DEL` would document the 600 s blocked window.
+4. Round-1 NOTE items 1-8 that the prompt left out of scope remain: `DEL STATUS_KEY`
+   racing a running batch, `outage_index` never escalating past 5 s, non-atomic
+   `HDEL`+`HSET`+`EXPIRE`, `mark_done` failure escaping the loop, malformed-payload
+   marker handling, `validateRequestOutput` dead code, and the fake-only nature of the
+   node-redis contract. Not regressions; still open.
+5. `client.ts` still casts node-redis to `SyncRedis`, so the runtime shape of variadic
+   `del` and `expire` is **unverified** by tests (only `NOTES.md`'s manual smoke).
+6. The new web `EXPIRE`-failure test checks both keys are deleted and a later enqueue
+   succeeds; it does not assert the `DEL STATUS_KEY` failure path (the fake's `del`
+   never fails). Minor gap.
 
 ## Verified by inspection
 
-- **Privacy:** the request payload is `{request_id, requested_at}`; status holds only
-  ids, timestamps, state, counts and a class name. `consumer.py`/`queue.py` log class
-  names only; `QueueUnavailableError` drops the original text. Tests assert their body
-  and URL sentinels stay out of hash/events/logs.
-- **Secrets/scope:** no `.env`, `secrets/`, `.gitignore`, `.dockerignore`, compose or
-  Dockerfile change. `.gitignore` still covers `.env`, `secrets/*`, `credentials.json`,
-  `token*.json`; `worker/.dockerignore` still excludes `.env`/`secrets`. Gmail scope is
-  still `gmail.readonly` only in `scripts/gmail_auth.py` and `gmail_client.py`.
-- **Spec:** `pipeline.py`, `db.py`, `gmail_client.py` and the schema are untouched by
-  this diff. The current code still has the fixed lookback, no ledger row on transient
-  errors, `attempts + 1` on invalid output, fill-empty-only upsert that never writes
-  `status`/`notes`/`applied_at`/`draft_id`, the link-conflict savepoint, and per-source
-  dedupe keys. No regression from this change.
-- **Idempotency/isolation:** `requeue` re-runs `run_batch` only when `mark_running`
-  failed *before* a batch, so no duplicate work; pipeline dedupe/ledger unchanged.
-- **Scope:** all 7 modified files are on the allowed list in `prompts/task-10.md` §2;
-  no file outside it changed.
+- **Privacy:** the only new log is `type(exc).__name__`; the tests assert the URL,
+  payload and request id stay out of the log. No body, subject, snippet or address is
+  read, written or logged in this diff; nothing new leaves the machine.
+- **Secrets:** no `.env`, `secrets/`, `.gitignore`, `.dockerignore`, compose or
+  Dockerfile change; the root ignore file still covers `.env`, `secrets/*`,
+  `credentials.json`, `token*.json`, and `worker/.dockerignore` still excludes
+  `.env`/`secrets`. Gmail scope remains `gmail.readonly` only.
+- **Spec:** `pipeline.py`, `db.py`, `gmail_client.py`, schema and migrations are
+  untouched by this diff. Current code still has the fixed lookback, no ledger row on
+  transient errors, `attempts + 1` on invalid output, fill-empty-only upsert that never
+  writes `status`/`notes`/`applied_at`/`draft_id`, the link-conflict savepoint, and
+  per-source dedupe keys.
+- **Idempotency/isolation:** `take()` does not requeue, so no double push; the existing
+  `mark_running` requeue and pipeline dedupe/ledger are unchanged. Failure isolation
+  and per-email processing are untouched.
+- **Scope:** all 6 modified files are on the allowed list in `prompts/fix-3.md` §2;
+  `status.test.ts` changed only by the authorised fake `expire` method. No
+  out-of-scope application file changed.
+- **Tests:** the new cases exercise real control flow through fakes (marker-DEL
+  failure returns the request; EXPIRE failure cleans both keys and allows retry), not
+  assertions that pass regardless. Execution results remain unverified here.
 
-**Verdict: FIX FIRST.**
+**Verdict: SAFE TO COMMIT.**

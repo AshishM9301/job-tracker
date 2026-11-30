@@ -30,8 +30,7 @@ export interface SyncRedis {
   lPush(key: string, value: string): Promise<unknown>;
   hGetAll(key: string): Promise<Record<string, string> | Map<string, string> | null>;
   del(...keys: string[]): Promise<unknown>;
-  /** Optional so read-only test fakes that predate the status TTL still satisfy the interface. */
-  expire?(key: string, seconds: number): Promise<unknown>;
+  expire(key: string, seconds: number): Promise<unknown>;
   on?(event: string, listener: () => void): unknown;
 }
 
@@ -105,7 +104,7 @@ export async function requestSync(): Promise<SyncRequestOutput> {
         // Drop the previous run's fields so a partial enqueue cannot leave them behind.
         await client.del(STATUS_KEY);
         await client.hSet(STATUS_KEY, { state: "queued", requestId, queuedAt: requestedAt });
-        await client.expire?.(STATUS_KEY, QUEUED_STATUS_TTL_SECONDS);
+        await client.expire(STATUS_KEY, QUEUED_STATUS_TTL_SECONDS);
         await client.lPush(
           REQUESTS_KEY,
           JSON.stringify({ request_id: requestId, requested_at: requestedAt }),

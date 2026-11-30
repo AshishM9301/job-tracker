@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -142,7 +143,7 @@ def test_take_discards_malformed_payloads_without_raising() -> None:
     assert fake.payloads == []
 
 
-@pytest.mark.parametrize("operation", ["blpop", "delete", "hset", "hdel", "expire"])
+@pytest.mark.parametrize("operation", ["blpop", "hset", "hdel", "expire"])
 def test_redis_errors_become_content_free_unavailable_errors(operation: str) -> None:
     fake = FakeRedis(
         [_payload("req")],
@@ -160,6 +161,32 @@ def test_redis_errors_become_content_free_unavailable_errors(operation: str) -> 
     assert "ConnectionError" in message
     assert SENTINEL_URL not in message
     assert "cannot reach" not in message
+
+
+def test_take_returns_the_request_when_the_marker_delete_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="worker.queue")
+    payload = _payload("req-marker")
+    fake = FakeRedis(
+        [payload, _payload("next")],
+        errors={"delete": ConnectionError(f"cannot reach {SENTINEL_URL}")},
+    )
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+
+    request = queue.take()
+
+    assert request == SyncRequest("req-marker", "2026-11-30T10:00:00+00:00")
+    assert fake.deleted == []
+    assert fake.pushed == []
+    assert fake.payloads == [_payload("next")]
+    assert "QueueUnavailableError" in caplog.text
+    assert SENTINEL_URL not in caplog.text
+    assert payload not in caplog.text
+    assert "req-marker" not in caplog.text
+
+    healthy = FakeRedis([payload])
+    assert SyncQueue(SENTINEL_URL, client=healthy).take() == request
 
 
 def test_requeue_pushes_the_original_payload() -> None:

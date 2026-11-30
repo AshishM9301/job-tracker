@@ -117,7 +117,12 @@ class SyncQueue:
             ):
                 logger.warning("discarding malformed sync request")
                 continue
-            self._call("delete", MARKER_KEY)
+            try:
+                self._call("delete", MARKER_KEY)
+            except QueueUnavailableError as exc:
+                # The request is already off the list: keep it and let the marker
+                # expire on its own (≤ 600 s) rather than dropping the payload.
+                logger.warning("sync marker delete failed: %s", type(exc).__name__)
             return SyncRequest(parsed["request_id"], parsed["requested_at"])
 
     def requeue(self, request: SyncRequest) -> None:
