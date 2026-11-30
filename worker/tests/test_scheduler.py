@@ -127,6 +127,72 @@ def test_scheduled_failure_logs_class_name_only(caplog: pytest.LogCaptureFixture
     assert "secret-body-marker" not in caplog.text
 
 
+def test_unexpected_scheduled_exception_logs_class_name_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def fake_batch(value: Settings) -> Any:
+        raise RuntimeError("secret-body-marker")
+
+    with caplog.at_level(logging.ERROR, logger="worker.scheduler"):
+        _run_scheduled(_settings(), fake_batch)
+
+    assert "RuntimeError" in caplog.text
+    assert "secret-body-marker" not in caplog.text
+    assert not _batch_lock.locked()
+
+
+def test_unexpected_scheduled_failure_does_not_kill_scheduler(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _settings()
+    stop = threading.Event()
+    calls: list[Settings] = []
+
+    def fake_batch(value: Settings) -> Any:
+        calls.append(value)
+        if len(calls) == 2:  # the first scheduled run (call 1 is the startup run)
+            raise RuntimeError("secret-body-marker")
+        if len(calls) >= 3:
+            stop.set()
+
+    sched = build_scheduler(settings, batch_fn=fake_batch, trigger=IntervalTrigger(seconds=0.05))
+    with caplog.at_level(logging.ERROR, logger="worker.scheduler"):
+        assert (
+            serve(
+                settings,
+                batch_fn=fake_batch,
+                scheduler=sched,
+                stop_event=stop,
+                install_signal_handler=False,
+                poll_seconds=0.01,
+            )
+            == 0
+        )
+
+    assert len(calls) >= 3  # the scheduler survived and ran again
+    assert "RuntimeError" in caplog.text
+    assert "secret-body-marker" not in caplog.text
+    assert not sched.running
+
+
+def test_unexpected_startup_failure_returns_one_without_marker(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _settings()
+
+    def fake_batch(value: Settings) -> Any:
+        raise RuntimeError("secret-body-marker")
+
+    sched = build_scheduler(settings, batch_fn=fake_batch)
+    with caplog.at_level(logging.ERROR, logger="worker.scheduler"):
+        result = serve(settings, batch_fn=fake_batch, scheduler=sched, install_signal_handler=False)
+    assert result == 1
+
+    assert "RuntimeError" in caplog.text
+    assert "secret-body-marker" not in caplog.text
+    assert not sched.running
+
+
 def test_stop_handler_sets_event_on_sigterm() -> None:
     stop = threading.Event()
     previous = signal.signal(signal.SIGTERM, _make_stop_handler(stop))

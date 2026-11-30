@@ -6,11 +6,13 @@ and fails fast with an actionable message.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
 DEFAULT_OLLAMA_URL = "http://host.docker.internal:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+MIN_SYNC_INTERVAL_HOURS = 0.25
 
 
 def _required(name: str) -> str:
@@ -43,8 +45,10 @@ class Settings:
             interval = float(raw_interval)
         except ValueError as exc:
             raise RuntimeError("SYNC_INTERVAL_HOURS must be a number") from exc
-        if interval <= 0:
-            raise RuntimeError("SYNC_INTERVAL_HOURS must be greater than 0")
+        if not math.isfinite(interval) or interval < MIN_SYNC_INTERVAL_HOURS:
+            raise RuntimeError(
+                f"SYNC_INTERVAL_HOURS must be a finite number >= {MIN_SYNC_INTERVAL_HOURS}"
+            )
 
         raw_lookback = _optional("GMAIL_LOOKBACK_DAYS", "7")
         try:

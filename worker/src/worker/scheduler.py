@@ -36,6 +36,10 @@ def _run_scheduled(settings: Settings, batch_fn: BatchFn) -> None:
     except RUN_LEVEL_ERRORS as exc:
         # Class name only: never log the exception text or email content.
         logger.error("scheduled batch aborted: %s", type(exc).__name__)
+    except Exception as exc:
+        # Defence in depth: an unexpected exception must not reach APScheduler's
+        # default handler, which logs the traceback and exception text.
+        logger.error("scheduled batch aborted unexpectedly: %s", type(exc).__name__)
     finally:
         _batch_lock.release()
 
@@ -91,6 +95,10 @@ def serve(
             batch_fn(settings)  # run once at startup, before the first interval
         except RUN_LEVEL_ERRORS as exc:
             logger.error("startup batch aborted: %s", type(exc).__name__)
+            return 1
+        except Exception as exc:
+            # Same class-name-only boundary as scheduled runs: no traceback.
+            logger.error("startup batch aborted unexpectedly: %s", type(exc).__name__)
             return 1
 
         if not stop.is_set():

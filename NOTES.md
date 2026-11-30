@@ -2,17 +2,21 @@
 
 ## Current status
 
-**Tasks 1–7 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–8 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page. `jobs.list`, `jobs.stats`,
 `jobs.exportCsv`, `jobs.byId`, `jobs.update` and `jobs.updateStatus` are implemented
 over real Postgres data; status changes append exactly one history row and set
 `applied_at` on the first `applied` transition. The extractor, Gmail client, cheap
 filter, link normalization, worker pipeline and scheduler are implemented and
-covered by offline and opt-in DB tests. Live Gmail access is still pending owner
-action.
+covered by offline and opt-in DB tests. The task 8 security review is complete and
+every check is green. Live Gmail access is still pending owner action.
 
-Next action: **Task 8 — security and code review.**
+Tasks 9 (Redis queue + "Sync now") and 10 (Gmail drafts) are later work and remain
+unchecked.
+
+Next action: **none in this session** — live Gmail OAuth needs owner action before
+any real batch; tasks 9 and 10 are later.
 
 ---
 
@@ -273,7 +277,7 @@ task before the previous one's definition of done is met.
   task 7. `jobs.create`, `jobs.delete` and `emails.list` still throw
   `NOT_IMPLEMENTED` as planned.
 
-### [ ] 8. security and code review
+### [x] 8. security and code review
 
 - **Inputs:** everything above.
 - **Do:** audit for leaked secrets/bodies in logs, verify `.gitignore`/`.dockerignore`
@@ -360,6 +364,152 @@ recorded in `web/package-lock.json`. Nothing was hand-pinned from memory.
 Also resolved: `react-dom` 19.3.1, `@tanstack/react-query` 5.x, `pg` 8.x, `eslint` 8.57.1,
 `eslint-config-next` 15.5.29. Python packages stay pinned in `worker/requirements.txt` /
 `worker/requirements-dev.txt`; no separate Python lock file was generated in task 3.
+
+---
+
+## Session notes — task 8 (security review)
+
+All Python/pytest/ruff checks ran in the `job-tracker-worker` image via plain
+`docker run` (no `secrets/` bind mount, no `docker compose run worker`); all Node
+checks ran in `job-tracker-web-builder`. `.env` and `secrets/` were never opened,
+read, printed, grepped, hashed or copied; no connection string, token, password or
+real email value appears here or in any log. The main project's compose web binding
+stayed `127.0.0.1:${WEB_PORT:-3000}:3000` and nothing was committed. One safety-only
+deviation: the fresh-clone check used `docker compose -p jobtracker-task8-temp ...`
+and `WEB_PORT=3001` in that clone's throwaway `.env`, so it could not collide with
+the main project's containers or host port 3000.
+
+**Files touched**
+
+- Created: `worker/tests/test_config.py`, `worker/tests/test_logging_setup.py`.
+- Edited: `worker/src/worker/config.py`, `worker/src/worker/logging_setup.py`,
+  `worker/src/worker/scheduler.py` (REVIEW NOTE 1 boundary only),
+  `worker/tests/test_scheduler.py` (NOTE 1 tests only), this file.
+- Unchanged: schema, `drizzle/`, contracts, tRPC routers, `package.json`,
+  `package-lock.json`, `worker/requirements*.txt`, auth scope, service topology,
+  `SPEC.md`, `REVIEW.md`, pipeline behaviour, web UI, and every Dockerfile,
+  `.gitignore`, `.dockerignore` and compose file. No dependency was added.
+
+**Secret / ignore / image-layer audit**
+
+- `.gitignore` covers `.env`, `.env.*`, `secrets/*`, `credentials.json`,
+  `token.json`, `token.*.json` (only `.env.example` and `secrets/.gitkeep` are
+  un-ignored). Root, `worker/` and `web/` `.dockerignore` files exclude `.env`,
+  `.env.*`, `secrets`, credentials and tokens. Worker `COPY` lines copy only
+  requirements, `src/`, `pyproject.toml` and `tests/`; the web builder's
+  `COPY . .` is protected by `web/.dockerignore`.
+- Compose mounts only `./secrets/credentials.json:/secrets/credentials.json:ro`
+  and `./secrets/token.json:/secrets/token.json:ro` into the worker. `db` has no
+  `ports:`, `worker` has no `ports:`, `web` binds only
+  `127.0.0.1:${WEB_PORT:-3000}:3000`; `db`, `migrate`, `web` and `worker` all use
+  the `internal` network; `migrate` is `restart: "no"` and waits for `db` healthy;
+  `redis` stays behind the unused `queue` profile. The container `DATABASE_URL` is
+  derived from `POSTGRES_*` and was not copied into a log or this file.
+- `git log --all --name-only -- .env secrets` returned exactly one path,
+  `secrets/.gitkeep`, the intentional empty placeholder explicitly un-ignored by
+  `.gitignore`. No `.env`, `credentials.json` or `token*.json` was ever tracked.
+  The file was not opened (it is inside `secrets/`).
+- Worker and web image path scans (`.env`, `credentials.json`, `token*.json`)
+  both printed no paths.
+
+**Logging and scheduler boundary fixes**
+
+- `logging_setup.py`: added `EmailRedactionFilter` (email addresses →
+  `[redacted-email]`, bearer/authorization/token values → `[redacted-token]`,
+  formatted message capped at 500 chars plus a truncation marker) and attached it
+  to the stream handler before `logging.basicConfig(..., force=True)`. It formats
+  the record first, never raises (malformed args are suppressed), and never logs
+  the original value as a fallback. The `TODO(NOTES task 8)` is removed.
+- `scheduler.py`: `_run_scheduled` now has a final `except Exception` that logs
+  only `type(exc).__name__`; `serve` applies the same class-name-only handling to
+  an unexpected startup failure and still returns 1. The narrow
+  `RUN_LEVEL_ERRORS` handling, job id/flags, interval, startup run, lock and
+  SIGTERM shutdown are unchanged; no `BaseException`, `KeyboardInterrupt` or
+  `SystemExit` catch was added.
+- `test_logging_setup.py` covers address redaction, a bounded long body, token
+  values, malformed args and handler installation. `test_scheduler.py` adds three
+  NOTE 1 tests using `RuntimeError("secret-body-marker")`: class-name-only log,
+  scheduler survives a scheduled failure and runs again, and an unexpected startup
+  failure returns 1 with no marker. Existing pipeline and extractor privacy tests
+  still pass.
+
+**SYNC_INTERVAL_HOURS fix**
+
+- `config.py` now rejects non-finite (`nan`, `inf`, `-inf`) and values below
+  `0.25`; exactly `0.25` and `3` are accepted. The `RuntimeError` names
+  `SYNC_INTERVAL_HOURS` and the minimum. No other setting or default changed.
+- `test_config.py` uses only `DATABASE_URL=postgresql://unused`: `0.25`/`3`
+  accepted; `0.24`/`0`/`-1`/`nan`/`inf`/`-inf`/non-numeric rejected; missing
+  `DATABASE_URL` still raises the existing required-variable error.
+
+**Logs / SQL / Gmail-scope audit**
+
+- Worker logging calls contain only IDs, counts, durations, signal numbers and
+  exception class names. `pipeline._content_free_error` persists only the typed
+  extraction error's bounded (500-char, newline-stripped) content-free message;
+  `gmail_client._translate_error` uses only HTTP status and class name; tRPC's
+  `run()` wrapper logs only `[procedure] ErrorName` and returns a generic client
+  error. No body, subject, sender, snippet, address, token or connection string is
+  logged or sent to the client.
+- Worker SQL is all parameterized `%s`; no f-string or concatenated query. Web
+  Drizzle `sql` tagged templates are static and every user value is a bound
+  `${}` parameter. Gmail scope is exactly
+  `https://www.googleapis.com/auth/gmail.readonly` in `scripts/gmail_auth.py` and
+  `worker/src/worker/gmail_client.py`; grep found no `gmail.modify`,
+  `gmail.compose` or `gmail.send` in code (only future-phase mentions in docs and
+  prompts). No real leak was found, so no pipeline, Gmail or DB file needed editing.
+
+**Verification (every command and exact result)**
+
+| Command | Result |
+|---|---|
+| `git status --short`; `git --no-pager log --oneline -10` | HEAD `cb37b9c`; only untracked `prompts/task-8.md` |
+| `git log --all --name-only -- .env secrets` | one path: `secrets/.gitkeep` (empty placeholder, not a secret) |
+| `docker build -t job-tracker-worker ./worker` | pass (rebuilt after each edit) |
+| `docker run --rm job-tracker-worker pytest` | pass — **142 passed, 11 skipped** (opt-in DB cases) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass — 30 files already formatted |
+| `docker run --rm job-tracker-worker pytest tests/test_pipeline.py::test_logs_never_include_email_content tests/test_extractor.py -q` | pass — 47 passed |
+| worker image path scan | no paths |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass |
+| `docker build -t job-tracker-web ./web` | pass |
+| `docker run --rm job-tracker-web-builder npm test` | pass — 75 passed (11 files) |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass (only `next lint` deprecation warning) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| web image path scan | no paths |
+| `docker compose config --quiet` | pass (no output) |
+| `docker compose -p jobtracker-task8-temp config --quiet` (clone) | pass (no output) |
+| `docker compose -p jobtracker-task8-temp build` (clone) | pass (migrate, web, worker images) |
+| `docker compose -p jobtracker-task8-temp up -d db migrate web` (clone) | pass |
+| `docker compose -p jobtracker-task8-temp ps -a` (clone) | db healthy; migrate `Exited (0)`; web `Up 127.0.0.1:3001->3000/tcp` |
+| `GET http://127.0.0.1:3001/api/trpc/meta.health` | 200 with `status: ok` |
+| `docker build -t job-tracker-worker-temp ./worker` (clone) | pass |
+| cleanup | temp containers, network, volume, images and clone removed; main `job-tracker-*` containers untouched |
+
+`vitest run` still prints the pre-existing non-fatal Vite native-config warning.
+
+**Fresh clone**
+
+Cloned committed HEAD `cb37b9c` to a temp directory outside the repository.
+Created only a throwaway `.env` derived from `.env.example` (obviously fake
+password and database name, `WEB_PORT=3001`) and synthetic placeholder
+`secrets/credentials.json` / `secrets/token.json` (`FAKE_*` strings, no real client
+id, refresh token or account data). `config --quiet`, `build` and
+`up -d db migrate web` all passed; `migrate` exited 0 and web served health on
+loopback. The worker image built separately. The worker service was never started
+and no live batch ran. The clone and all its containers, network, volume and
+images were removed; no main-project volume was touched.
+
+**Explicitly not run**
+
+- No live worker, Gmail batch, real mailbox, Ollama call or `secrets/` mount.
+- No `docker compose run worker`, no `docker compose exec db env`, no full
+  `docker compose config` output.
+- No 5,001-row export execution (the guard was inspected in task 7).
+- No database-dependent worker tests: the 11 opt-in `test_db.py` cases stayed
+  skipped because enabling them would require reading `.env` or `secrets/`.
+- No schema, migration, contract, package or topology change.
 
 ---
 
