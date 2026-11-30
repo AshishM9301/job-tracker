@@ -63,7 +63,19 @@ def serve_queue(
                     continue
 
                 outage_index = 0
-                sync_queue.mark_running(request.request_id)
+                try:
+                    sync_queue.mark_running(request.request_id)
+                except QueueUnavailableError as exc:
+                    # The request was already popped: put it back before backing off.
+                    logger.error("sync queue unavailable: %s", type(exc).__name__)
+                    try:
+                        sync_queue.requeue(request)
+                    except QueueUnavailableError as requeue_exc:
+                        logger.error("sync queue unavailable: %s", type(requeue_exc).__name__)
+                    _backoff(stop, backoff_seconds[outage_index])
+                    outage_index = min(outage_index + 1, len(backoff_seconds) - 1)
+                    continue
+
                 error_class = "UnknownError"
                 for attempt in range(MAX_ATTEMPTS):
                     try:
@@ -81,6 +93,11 @@ def serve_queue(
                     if attempt + 1 < MAX_ATTEMPTS:
                         _backoff(stop, backoff_seconds[attempt])
                         if stop.is_set():
+                            # Leave an honest failed state instead of a stuck `running`.
+                            try:
+                                sync_queue.mark_failed("ShutdownInterrupted")
+                            except QueueUnavailableError as exc:
+                                logger.error("sync queue unavailable: %s", type(exc).__name__)
                             break
                 else:
                     sync_queue.mark_failed(error_class)

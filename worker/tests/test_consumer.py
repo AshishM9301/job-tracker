@@ -45,11 +45,25 @@ class RecordingEvent(threading.Event):
 
 
 class FakeQueue:
-    def __init__(self, requests: list[str], *, take_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        requests: list[str],
+        *,
+        take_error: Exception | None = None,
+        mark_running_error: Exception | None = None,
+        requeue_error: Exception | None = None,
+        mark_failed_error: Exception | None = None,
+        stop_when_empty: threading.Event | None = None,
+    ) -> None:
         self.requests = list(requests)
         self.take_error = take_error
+        self.mark_running_error = mark_running_error
+        self.requeue_error = requeue_error
+        self.mark_failed_error = mark_failed_error
+        self.stop_when_empty = stop_when_empty
         self.events: list[Any] = []
         self.status: dict[str, str] = {}
+        self.mark_running_calls = 0
         self.closed = False
 
     def take(self, timeout: int = 1) -> Any:
@@ -57,13 +71,24 @@ class FakeQueue:
         if self.take_error is not None:
             raise self.take_error
         if not self.requests:
+            if self.stop_when_empty is not None:
+                self.stop_when_empty.set()
             return None
         request_id = self.requests.pop(0)
         return type("Request", (), {"request_id": request_id, "requested_at": "now"})()
 
     def mark_running(self, request_id: str) -> None:
+        self.mark_running_calls += 1
         self.events.append(("running", request_id))
+        if self.mark_running_error is not None and self.mark_running_calls == 1:
+            raise self.mark_running_error
         self.status["state"] = "running"
+
+    def requeue(self, request: Any) -> None:
+        self.events.append(("requeue", request.request_id))
+        if self.requeue_error is not None:
+            raise self.requeue_error
+        self.requests.insert(0, request.request_id)
 
     def mark_done(self, report: BatchReport) -> None:
         self.events.append(("done", report.run_id))
@@ -72,6 +97,8 @@ class FakeQueue:
 
     def mark_failed(self, error_class: str) -> None:
         self.events.append(("failed", error_class))
+        if self.mark_failed_error is not None:
+            raise self.mark_failed_error
         self.status["state"] = "failed"
         self.status["lastErrorClass"] = error_class
 
@@ -229,4 +256,144 @@ def test_stop_before_first_take_runs_no_batch() -> None:
         == 0
     )
     assert queue.events == []
+    assert queue.closed
+
+
+def test_mark_running_failure_requeues_and_runs_on_the_next_take(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="worker.consumer")
+    queue = FakeQueue(
+        ["req-1"],
+        mark_running_error=QueueUnavailableError(f"Redis said {BODY_SENTINEL}"),
+    )
+    stop = RecordingEvent()
+    batches: list[str] = []
+
+    def batch(settings: Settings) -> BatchReport:
+        batches.append("batch")
+        stop.set()
+        return BatchReport(run_id="run-1", fetched=2)
+
+    assert (
+        serve_queue(
+            _settings(),
+            queue=queue,
+            batch_fn=batch,
+            stop_event=stop,
+            install_signal_handler=False,
+            backoff_seconds=(0.01, 0.02),
+        )
+        == 0
+    )
+    assert batches == ["batch"]
+    assert [event for event in queue.events if event[0] in {"running", "requeue", "done"}] == [
+        ("running", "req-1"),
+        ("requeue", "req-1"),
+        ("running", "req-1"),
+        ("done", "run-1"),
+    ]
+    assert stop.waits == [0.01]
+    assert "QueueUnavailableError" in caplog.text
+    assert BODY_SENTINEL not in caplog.text
+    assert BODY_SENTINEL not in str(queue.events)
+    assert BODY_SENTINEL not in str(queue.status)
+    assert queue.closed
+
+
+def test_requeue_failure_logs_class_only_and_exits_cleanly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="worker.consumer")
+    stop = RecordingEvent()
+    queue = FakeQueue(
+        ["req-1"],
+        mark_running_error=QueueUnavailableError(f"Redis said {BODY_SENTINEL}"),
+        requeue_error=QueueUnavailableError(f"Redis said {BODY_SENTINEL}"),
+        stop_when_empty=stop,
+    )
+    batches = 0
+
+    def batch(settings: Settings) -> BatchReport:
+        nonlocal batches
+        batches += 1
+        return BatchReport(run_id="never")
+
+    assert (
+        serve_queue(
+            _settings(),
+            queue=queue,
+            batch_fn=batch,
+            stop_event=stop,
+            install_signal_handler=False,
+            backoff_seconds=(0.01, 0.02),
+        )
+        == 0
+    )
+    assert batches == 0
+    assert stop.waits == [0.01]
+    assert caplog.text.count("QueueUnavailableError") == 2
+    assert BODY_SENTINEL not in caplog.text
+    assert BODY_SENTINEL not in str(queue.events)
+    assert queue.closed
+
+
+def test_stop_during_retry_backoff_marks_shutdown_interrupted() -> None:
+    queue = FakeQueue(["req-1"])
+    stop = RecordingEvent(stop_after_waits=1)
+    attempts = 0
+
+    def batch(settings: Settings) -> BatchReport:
+        nonlocal attempts
+        attempts += 1
+        raise OllamaUnavailableError(f"Ollama failed with {BODY_SENTINEL}")
+
+    assert (
+        serve_queue(
+            _settings(),
+            queue=queue,
+            batch_fn=batch,
+            stop_event=stop,
+            install_signal_handler=False,
+            backoff_seconds=(0.01, 0.02),
+        )
+        == 0
+    )
+    assert attempts == 1
+    assert queue.events.count(("failed", "ShutdownInterrupted")) == 1
+    assert ("failed", "OllamaUnavailableError") not in queue.events
+    assert stop.waits == [0.01]
+    assert queue.status == {"state": "failed", "lastErrorClass": "ShutdownInterrupted"}
+    assert BODY_SENTINEL not in str(queue.events)
+    assert BODY_SENTINEL not in str(queue.status)
+    assert queue.closed
+
+
+def test_shutdown_mark_failed_failure_is_logged_by_class_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="worker.consumer")
+    stop = RecordingEvent(stop_after_waits=1)
+    queue = FakeQueue(
+        ["req-1"],
+        mark_failed_error=QueueUnavailableError(f"Redis said {BODY_SENTINEL}"),
+    )
+
+    def batch(settings: Settings) -> BatchReport:
+        raise OllamaUnavailableError("failed")
+
+    assert (
+        serve_queue(
+            _settings(),
+            queue=queue,
+            batch_fn=batch,
+            stop_event=stop,
+            install_signal_handler=False,
+            backoff_seconds=(0.01, 0.02),
+        )
+        == 0
+    )
+    assert ("failed", "ShutdownInterrupted") in queue.events
+    assert "QueueUnavailableError" in caplog.text
+    assert BODY_SENTINEL not in caplog.text
     assert queue.closed

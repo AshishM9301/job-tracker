@@ -1,77 +1,75 @@
-# Review — task-9 changes since 5db735d
+# Review — sync queue status/enqueue hardening (working tree vs 022e961)
 
-Scope: working-tree changes since HEAD (compose/env/docs/SPEC/README, worker
-`config/cli/run/requirements`, web `contracts/root/emails` + package manifests,
-and new `worker/src/worker/{queue,consumer}.py`, `worker/tests/test_{queue,consumer,cli}.py`,
-`web/src/server/{sync/*,trpc/routers/sync.ts}`, `web/src/components/sync/SyncNowPanel.tsx`).
-Read-only review: no docker/python/node/npm/pip run, so NOTES' test, lint, build,
-compose and Redis smoke results are **unverified**.
+Scope: the 7 modified files (`NOTES.md`, web `sync/client{,.test}.ts`, worker
+`queue.py`, `consumer.py`, both tests); no untracked files. Read-only review: no
+docker/python/node/npm/pip was run, so every test/lint/build/smoke result recorded in
+`NOTES.md` is **unverified**. The task-9 fix prompt is `prompts/task-10.md`.
 
 ## BLOCKER
-None. No privacy, secret, scope, ledger/upsert or dedupe regression found.
+
+None. All five findings are substantially addressed; no privacy, secret, ledger,
+upsert, dedupe or scope regression found.
 
 ## SHOULD FIX
-1. **Partial enqueue leaves a permanent `queued` state and a dead button.**
-   `web/src/server/sync/client.ts` `requestSync` (101-116) does `hSet` then
-   `lPush`; if `lPush` fails the catch deletes only the marker. The status hash
-   stays `state=queued` with no request in the list, and
-   `SyncNowPanel.tsx` 74-75 disables the button while queued — the UI deadlocks
-   until another API call or manual key deletion. Fix: on any failure delete
-   `jobtracker:sync:status` or write `state: "failed"`.
-2. **`queued`/`running` status is never cleared.** The status hash has no TTL
-   (`queue.py` `mark_*`; both writers) and nothing resets it when the consumer
-   never starts or dies before `mark_running`. The documented smoke step "start
-   redis only, then Sync now" leaves the button disabled forever. Fix: set a TTL
-   on the status hash and/or treat `queued` as stale when the marker/request is
-   gone or older than the TTL.
-3. **`mark_running`/`mark_failed` keep stale fields.** `worker/src/worker/queue.py`
-   99-109 and 130-139 do not clear `runId`, `finishedAt` or the count fields.
-   A failed run therefore displays the previous successful run's run id and
-   counts, and `mark_running` pairs a new `startedAt` with the old `finishedAt`.
-   Fix: `hdel` stale fields or rewrite the whole hash once per state.
-4. **SIGTERM during retry backoff leaves state `running`.** `consumer.py` 81-84
-   breaks the attempt loop without `mark_failed`, then the outer loop exits;
-   the panel stays disabled. Fix: on stop, `mark_failed("ShutdownInterrupted")`
-   (or reset to idle) before returning.
-5. **A taken request can be lost silently.** `queue.py` 96-97 deletes the marker
-   after `BLPOP`, then `consumer.py` 66 calls `mark_running`; if that raises the
-   request is gone with no status write. Fix: re-push the payload or mark the
-   request failed when `mark_running` fails.
+
+1. **`worker/src/worker/queue.py` `take()` 99-121 — a popped request can still be
+   lost.** After `BLPOP` succeeds, `DEL MARKER_KEY` at line 120 can raise; the payload
+   is then discarded and `consumer.py` 104-108 only logs. FIX 5's `requeue` covers
+   `mark_running` failures, not this one. Fix: catch the marker-delete failure and
+   still return the parsed request (the marker expires in 600 s), or requeue before
+   re-raising. Add a test where `delete` fails and the request is still processed.
+2. **`web/src/server/sync/client.ts` 33-34,108 — the TTL is optional, not required.**
+   `client.expire?.(...)` silently skips the TTL when a client lacks the method, which
+   removes the self-healing guarantee the fix exists for; the in-repo
+   `status.test.ts` fake lacks `expire`, which is why it was made optional. Fix: make
+   `expire` required and implement it in every fake (coordinate the out-of-scope
+   `status.test.ts` edit), or throw a typed error instead of `?.`.
 
 ## NOTE
-1. `consumer.py` 77-90: `mark_done`/`mark_failed` sit in the `else`/post-loop
-   position, so a non-`QueueUnavailableError` there escapes `serve_queue` and
-   exits; an empty injected `backoff_seconds` also raises `IndexError`.
-2. `client.ts` 77-86 resets `cached = null` without `close()`, and two concurrent
-   first calls can each open a connection; the abandoned client leaks until GC.
-3. `client.ts` 128-131 `validateRequestOutput` is unused dead code.
-4. `SyncNowPanel.tsx` 71-73/101 shows "Queue unavailable" before the first status
-   fetch because `available` defaults to `false` — a misleading flash.
-5. Tests: real behaviour is exercised with fakes, but there is no test for the
-   `hSet`-failure path, stale-field clearing, SIGTERM mid-retry, or that a hash
-   written by `SyncQueue` parses through `parseSyncStatus` (fixtures are hand
-   written, so a cross-language key mismatch would pass both suites).
-6. Runtime shape of node-redis v6 `set({condition, expiration})` is unverified
-   from code: the real client is cast `as unknown as SyncRedis` (client.ts 52),
-   so typecheck cannot catch an API mismatch. Only NOTES' manual smoke claims it
-   worked.
-7. `prompts/task-9.md` is untracked; it is the workflow prompt, not app code — no
-   scope violation, but it should not be committed with the feature.
+
+1. `client.ts` 106 `DEL STATUS_KEY` can erase an in-progress batch's `running` state,
+   because `take()` already removed the marker. A second API request during a run shows
+   `queued` until `mark_done` overwrites it; data stays safe through pipeline dedupe.
+2. `consumer.py` 65 resets `outage_index` before `mark_running`, and 75-76 increments
+   it only after the backoff; repeated `mark_running` failures therefore always wait
+   `backoff_seconds[0]` (5 s) and never escalate to 30 s.
+3. `queue.py` `mark_running`/`mark_failed` issue separate `HDEL` + `HSET` + `EXPIRE`
+   calls; a crash between them leaves a partially cleared hash with no refreshed TTL.
+   A pipeline/MULTI would make each transition atomic.
+4. `consumer.py` 90: a `mark_done` failure after a successful batch escapes to the
+   outer handler; the request is consumed and the status stays `running` until TTL.
+   Data is already committed, but the panel can show a stale running state.
+5. `queue.py` `take()` 109/118 discards malformed payloads without deleting the marker,
+   so a bad request blocks the button until the 600 s marker TTL (pre-existing).
+6. Tests exercise real control flow through fakes, but none covers the `take()`
+   marker-DEL failure, web `EXPIRE` failure (`FakeRedis` only fakes `failPush`/
+   `failHSet`), `DEL STATUS_KEY` failure, or `mark_done` failure. The camelCase parity
+   test hardcodes the web field set instead of running the real `parseSyncStatus`.
+7. `client.ts` 47-55 casts node-redis to `SyncRedis`; the runtime shape of variadic
+   `del` and `expire` is unverified by tests (only `NOTES`' manual smoke). The unused
+   `validateRequestOutput` remains dead code.
+8. No test proves a requeued request followed by a second enqueue cannot double-run;
+   accepted as harmless because pipeline dedupe/ledger are unchanged, but it is
+   untested in this diff.
 
 ## Verified by inspection
-- Privacy/secrets: queue payload is `request_id` + timestamp; status stores only
-  ids, timestamps, counts, state and an exception class name; `queue.py`/
-  `consumer.py` log class names only and `QueueUnavailableError` drops the
-  original text; no `.env`/`secrets/` content, ignore rules, Gmail scope or
-  compose bindings changed. `db`/`worker`/`queue-worker` stay unpublished and
-  `web` stays `127.0.0.1`.
-- Idempotency/spec: pipeline, SQL, ledger, fill-empty upsert and link-conflict
-  handling are untouched; consumer retries `run_batch`, which the pipeline's
-  dedupe key and ledger make idempotent. Per-email isolation unchanged.
-- Compose: `queue-worker` overrides `CMD` (the worker image has no ENTRYPOINT),
-  so `python -m worker --queue` starts, and `redis` has a healthcheck for
-  `service_healthy`.
-- Scope: every modified/created app file is on the task-9 allowed list.
 
-FIX FIRST
-STOP
+- **Privacy:** the request payload is `{request_id, requested_at}`; status holds only
+  ids, timestamps, state, counts and a class name. `consumer.py`/`queue.py` log class
+  names only; `QueueUnavailableError` drops the original text. Tests assert their body
+  and URL sentinels stay out of hash/events/logs.
+- **Secrets/scope:** no `.env`, `secrets/`, `.gitignore`, `.dockerignore`, compose or
+  Dockerfile change. `.gitignore` still covers `.env`, `secrets/*`, `credentials.json`,
+  `token*.json`; `worker/.dockerignore` still excludes `.env`/`secrets`. Gmail scope is
+  still `gmail.readonly` only in `scripts/gmail_auth.py` and `gmail_client.py`.
+- **Spec:** `pipeline.py`, `db.py`, `gmail_client.py` and the schema are untouched by
+  this diff. The current code still has the fixed lookback, no ledger row on transient
+  errors, `attempts + 1` on invalid output, fill-empty-only upsert that never writes
+  `status`/`notes`/`applied_at`/`draft_id`, the link-conflict savepoint, and per-source
+  dedupe keys. No regression from this change.
+- **Idempotency/isolation:** `requeue` re-runs `run_batch` only when `mark_running`
+  failed *before* a batch, so no duplicate work; pipeline dedupe/ledger unchanged.
+- **Scope:** all 7 modified files are on the allowed list in `prompts/task-10.md` §2;
+  no file outside it changed.
+
+**Verdict: FIX FIRST.**

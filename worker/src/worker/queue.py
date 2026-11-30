@@ -22,6 +22,30 @@ REQUESTS_KEY = "jobtracker:sync:requests"
 MARKER_KEY = "jobtracker:sync:queued"
 STATUS_KEY = "jobtracker:sync:status"
 MARKER_TTL_SECONDS = 600
+RUNNING_STATUS_TTL_SECONDS = 7200
+FINAL_STATUS_TTL_SECONDS = 86400
+
+STALE_RUN_FIELDS = (
+    "runId",
+    "finishedAt",
+    "fetched",
+    "retried",
+    "skippedByFilter",
+    "skippedByLlm",
+    "llmFailed",
+    "jobsInserted",
+    "jobsUpdated",
+    "lastErrorClass",
+)
+COUNT_FIELDS = (
+    "fetched",
+    "retried",
+    "skippedByFilter",
+    "skippedByLlm",
+    "llmFailed",
+    "jobsInserted",
+    "jobsUpdated",
+)
 
 _CONNECT_TIMEOUT_SECONDS = 2
 _CLASS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
@@ -96,7 +120,16 @@ class SyncQueue:
             self._call("delete", MARKER_KEY)
             return SyncRequest(parsed["request_id"], parsed["requested_at"])
 
+    def requeue(self, request: SyncRequest) -> None:
+        """Push a taken request back so a failed status write does not lose it."""
+        self._call(
+            "lpush",
+            REQUESTS_KEY,
+            json.dumps({"request_id": request.request_id, "requested_at": request.requested_at}),
+        )
+
     def mark_running(self, request_id: str) -> None:
+        self._call("hdel", STATUS_KEY, *STALE_RUN_FIELDS)
         self._call(
             "hset",
             STATUS_KEY,
@@ -104,9 +137,9 @@ class SyncQueue:
                 "state": "running",
                 "requestId": request_id,
                 "startedAt": _now(),
-                "lastErrorClass": "",
             },
         )
+        self._call("expire", STATUS_KEY, RUNNING_STATUS_TTL_SECONDS)
 
     def mark_done(self, report: BatchReport) -> None:
         self._call(
@@ -126,8 +159,10 @@ class SyncQueue:
                 "lastErrorClass": "",
             },
         )
+        self._call("expire", STATUS_KEY, FINAL_STATUS_TTL_SECONDS)
 
     def mark_failed(self, error_class: str) -> None:
+        self._call("hdel", STATUS_KEY, "runId", *COUNT_FIELDS)
         self._call(
             "hset",
             STATUS_KEY,
@@ -137,6 +172,7 @@ class SyncQueue:
                 "lastErrorClass": _safe_class_name(error_class),
             },
         )
+        self._call("expire", STATUS_KEY, FINAL_STATUS_TTL_SECONDS)
 
     def close(self) -> None:
         """Best-effort close; a close failure must never break the loop."""

@@ -15,6 +15,7 @@ export const REQUESTS_KEY = "jobtracker:sync:requests";
 export const MARKER_KEY = "jobtracker:sync:queued";
 export const STATUS_KEY = "jobtracker:sync:status";
 export const MARKER_TTL_SECONDS = 600;
+export const QUEUED_STATUS_TTL_SECONDS = 600;
 
 const CONNECT_TIMEOUT_MS = 2000;
 
@@ -29,6 +30,8 @@ export interface SyncRedis {
   lPush(key: string, value: string): Promise<unknown>;
   hGetAll(key: string): Promise<Record<string, string> | Map<string, string> | null>;
   del(...keys: string[]): Promise<unknown>;
+  /** Optional so read-only test fakes that predate the status TTL still satisfy the interface. */
+  expire?(key: string, seconds: number): Promise<unknown>;
   on?(event: string, listener: () => void): unknown;
 }
 
@@ -99,16 +102,20 @@ export async function requestSync(): Promise<SyncRequestOutput> {
         return { queued: false, reason: "already_queued", requestId: null };
       }
       try {
+        // Drop the previous run's fields so a partial enqueue cannot leave them behind.
+        await client.del(STATUS_KEY);
         await client.hSet(STATUS_KEY, { state: "queued", requestId, queuedAt: requestedAt });
+        await client.expire?.(STATUS_KEY, QUEUED_STATUS_TTL_SECONDS);
         await client.lPush(
           REQUESTS_KEY,
           JSON.stringify({ request_id: requestId, requested_at: requestedAt }),
         );
         return { queued: true, reason: "queued", requestId };
       } catch (error) {
-        // Best effort: let another click retry if the enqueue did not complete.
+        // Best effort: clear both the marker and the orphaned queued status so the
+        // panel re-enables and another click can retry.
         try {
-          await client.del(MARKER_KEY);
+          await client.del(MARKER_KEY, STATUS_KEY);
         } catch {
           // Nothing else to clean up; withRedis maps the original error.
         }

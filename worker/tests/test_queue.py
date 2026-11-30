@@ -8,15 +8,36 @@ from typing import Any
 import pytest
 from worker.pipeline import BatchReport
 from worker.queue import (
+    FINAL_STATUS_TTL_SECONDS,
     MARKER_KEY,
     REQUESTS_KEY,
+    RUNNING_STATUS_TTL_SECONDS,
     STATUS_KEY,
     QueueUnavailableError,
     SyncQueue,
+    SyncRequest,
 )
 
 SENTINEL_URL = "redis://user:not-a-real-secret@redis.test.invalid:6379/0"
 BODY_SENTINEL = "secret-body-marker-9f2b"
+
+# The camelCase hash contract read by web `parseSyncStatus`.
+WEB_STATUS_FIELDS = {
+    "state",
+    "requestId",
+    "queuedAt",
+    "startedAt",
+    "finishedAt",
+    "runId",
+    "fetched",
+    "retried",
+    "skippedByFilter",
+    "skippedByLlm",
+    "llmFailed",
+    "jobsInserted",
+    "jobsUpdated",
+    "lastErrorClass",
+}
 
 
 class FakeRedis:
@@ -27,6 +48,9 @@ class FakeRedis:
         self.errors = dict(errors or {})
         self.hash: dict[str, str] = {}
         self.deleted: list[str] = []
+        self.expires: list[tuple[str, int]] = []
+        self.pushed: list[tuple[str, str]] = []
+        self.hdel_calls: list[tuple[str, tuple[str, ...]]] = []
         self.closed = False
 
     def _maybe_fail(self, operation: str) -> None:
@@ -50,12 +74,45 @@ class FakeRedis:
         self.hash.update(mapping or {})
         return 1
 
+    def hdel(self, key: str, *fields: str) -> int:
+        self._maybe_fail("hdel")
+        self.hdel_calls.append((key, tuple(fields)))
+        removed = 0
+        for field in fields:
+            if field in self.hash:
+                del self.hash[field]
+                removed += 1
+        return removed
+
+    def expire(self, key: str, seconds: int) -> bool:
+        self._maybe_fail("expire")
+        self.expires.append((key, seconds))
+        return True
+
+    def lpush(self, key: str, value: str) -> int:
+        self._maybe_fail("lpush")
+        self.pushed.insert(0, (key, value))
+        return 1
+
     def close(self) -> None:
         self.closed = True
 
 
 def _payload(request_id: str) -> str:
     return json.dumps({"request_id": request_id, "requested_at": "2026-11-30T10:00:00+00:00"})
+
+
+def _report() -> BatchReport:
+    return BatchReport(
+        run_id="run-42",
+        fetched=7,
+        retried=2,
+        skipped_by_filter=1,
+        skipped_by_llm=3,
+        llm_failed=1,
+        jobs_inserted=4,
+        jobs_updated=5,
+    )
 
 
 def test_take_returns_oldest_request_and_deletes_marker() -> None:
@@ -85,7 +142,7 @@ def test_take_discards_malformed_payloads_without_raising() -> None:
     assert fake.payloads == []
 
 
-@pytest.mark.parametrize("operation", ["blpop", "delete", "hset"])
+@pytest.mark.parametrize("operation", ["blpop", "delete", "hset", "hdel", "expire"])
 def test_redis_errors_become_content_free_unavailable_errors(operation: str) -> None:
     fake = FakeRedis(
         [_payload("req")],
@@ -94,7 +151,7 @@ def test_redis_errors_become_content_free_unavailable_errors(operation: str) -> 
     queue = SyncQueue(SENTINEL_URL, client=fake)
 
     with pytest.raises(QueueUnavailableError) as caught:
-        if operation == "hset":
+        if operation in {"hset", "hdel", "expire"}:
             queue.mark_running("req")
         else:
             queue.take()
@@ -105,22 +162,37 @@ def test_redis_errors_become_content_free_unavailable_errors(operation: str) -> 
     assert "cannot reach" not in message
 
 
+def test_requeue_pushes_the_original_payload() -> None:
+    fake = FakeRedis()
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+
+    queue.requeue(SyncRequest("req-9", "2026-11-30T10:00:00+00:00"))
+
+    assert fake.pushed == [
+        (
+            REQUESTS_KEY,
+            json.dumps({"request_id": "req-9", "requested_at": "2026-11-30T10:00:00+00:00"}),
+        )
+    ]
+
+
+def test_requeue_failure_is_content_free() -> None:
+    fake = FakeRedis(errors={"lpush": ConnectionError(f"cannot reach {SENTINEL_URL}")})
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+
+    with pytest.raises(QueueUnavailableError) as caught:
+        queue.requeue(SyncRequest("req-9", "2026-11-30T10:00:00+00:00"))
+
+    assert "ConnectionError" in str(caught.value)
+    assert SENTINEL_URL not in str(caught.value)
+
+
 def test_status_writes_use_only_allowed_fields_and_report_counts() -> None:
     fake = FakeRedis()
     queue = SyncQueue(SENTINEL_URL, client=fake)
-    report = BatchReport(
-        run_id="run-42",
-        fetched=7,
-        retried=2,
-        skipped_by_filter=1,
-        skipped_by_llm=3,
-        llm_failed=1,
-        jobs_inserted=4,
-        jobs_updated=5,
-    )
 
     queue.mark_running("req-1")
-    queue.mark_done(report)
+    queue.mark_done(_report())
 
     assert fake.hash["state"] == "done"
     assert fake.hash["requestId"] == "req-1"
@@ -134,6 +206,88 @@ def test_status_writes_use_only_allowed_fields_and_report_counts() -> None:
     assert fake.hash["jobsUpdated"] == "5"
     assert all("body" not in key.lower() for key in fake.hash)
     assert BODY_SENTINEL not in str(fake.hash)
+
+
+def test_status_hash_keys_match_the_web_camel_case_contract() -> None:
+    fake = FakeRedis()
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+    fake.hash["queuedAt"] = "2026-11-30T09:59:00+00:00"
+
+    queue.mark_running("req-1")
+    queue.mark_done(_report())
+
+    assert set(fake.hash) == WEB_STATUS_FIELDS
+    assert "run_id" not in fake.hash
+    assert "skipped_by_filter" not in fake.hash
+
+
+def test_every_status_write_refreshes_its_ttl() -> None:
+    fake = FakeRedis()
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+
+    queue.mark_running("req-1")
+    assert fake.expires == [(STATUS_KEY, RUNNING_STATUS_TTL_SECONDS)]
+    assert RUNNING_STATUS_TTL_SECONDS == 7200
+
+    queue.mark_done(_report())
+    assert fake.expires[-1] == (STATUS_KEY, FINAL_STATUS_TTL_SECONDS)
+    assert FINAL_STATUS_TTL_SECONDS == 86400
+
+    queue.mark_failed("RuntimeError")
+    assert fake.expires[-1] == (STATUS_KEY, FINAL_STATUS_TTL_SECONDS)
+
+
+def test_mark_running_clears_a_previous_finished_run() -> None:
+    fake = FakeRedis()
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+    fake.hash["queuedAt"] = "2026-11-30T09:59:00+00:00"
+    queue.mark_done(_report())
+
+    assert fake.hash["runId"] == "run-42"
+    assert "finishedAt" in fake.hash
+
+    queue.mark_running("req-2")
+
+    assert fake.hash["state"] == "running"
+    assert fake.hash["requestId"] == "req-2"
+    assert fake.hash["queuedAt"] == "2026-11-30T09:59:00+00:00"
+    assert "runId" not in fake.hash
+    assert "finishedAt" not in fake.hash
+    assert "fetched" not in fake.hash
+    assert "retried" not in fake.hash
+    assert "skippedByFilter" not in fake.hash
+    assert "skippedByLlm" not in fake.hash
+    assert "llmFailed" not in fake.hash
+    assert "jobsInserted" not in fake.hash
+    assert "jobsUpdated" not in fake.hash
+    assert "lastErrorClass" not in fake.hash
+
+
+def test_mark_failed_clears_previous_run_fields_and_keeps_history() -> None:
+    fake = FakeRedis()
+    queue = SyncQueue(SENTINEL_URL, client=fake)
+    fake.hash["queuedAt"] = "2026-11-30T09:59:00+00:00"
+    queue.mark_running("req-1")
+    queue.mark_done(_report())
+
+    queue.mark_failed("RuntimeError")
+
+    assert fake.hash["state"] == "failed"
+    assert fake.hash["lastErrorClass"] == "RuntimeError"
+    assert fake.hash["requestId"] == "req-1"
+    assert fake.hash["queuedAt"] == "2026-11-30T09:59:00+00:00"
+    assert "startedAt" in fake.hash
+    assert "runId" not in fake.hash
+    for field in (
+        "fetched",
+        "retried",
+        "skippedByFilter",
+        "skippedByLlm",
+        "llmFailed",
+        "jobsInserted",
+        "jobsUpdated",
+    ):
+        assert field not in fake.hash
 
 
 def test_mark_failed_stores_only_a_class_name() -> None:

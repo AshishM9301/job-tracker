@@ -133,6 +133,138 @@ Nothing was committed and no `.env`/`secrets/` value was read or printed.
 
 ---
 
+## Review fix — sync queue status and enqueue hardening
+
+`REVIEW.md` has no BLOCKER and five open SHOULD FIX items against the task-9 sync
+queue. This session fixes and verifies only those five; it does **not** start task 10,
+add `gmail.compose`, a draft builder, `jobs.draft_id`, a send path or any drafting UI.
+`REVIEW.md` itself was not edited.
+
+**Baseline deviation.** The prompt described an uncommitted task-9 set at HEAD
+`5db735d`; actual HEAD was `022e961` ("feat(sync): implement Redis-backed manual sync
+queue and client") with a clean working tree. The task-9 set is already committed and
+was treated as the current state; nothing was reverted, staged or committed.
+
+**Findings and fixes**
+
+1. Partial enqueue left a permanent `queued` state. `requestSync` now `DEL`s
+   `jobtracker:sync:status` before writing the queued hash, and on any failure after
+   the marker is set it best-effort deletes `MARKER_KEY` **and** `STATUS_KEY` in one
+   `del(...)` call before returning `redis_unavailable`. The marker keeps `NX EX 600`
+   semantics, so a second click still returns `already_queued`.
+2. `queued`/`running` status never cleared. Every status write now refreshes a TTL:
+   600 s for the web's queued hash (same as the marker), 7200 s (2 h) after
+   `mark_running`, 86400 s (24 h) after `mark_done`/`mark_failed`. A `queued` hash
+   disappears with its marker when no consumer takes the request; a `running` hash
+   from a dead consumer disappears after 2 h. Once gone, `sync.status` returns
+   `status: null` and the panel re-enables and shows "No sync run recorded yet."
+   No contract field was added; `status.ts`/`contracts.ts` are unchanged.
+   Accepted trade-off: a manual request whose consumer never starts can be enqueued
+   again after the marker TTL, and the last-run display is only kept for 24 h.
+   Duplicate manual batches remain harmless because the pipeline's dedupe keys and
+   ledger are idempotent.
+3. `mark_running`/`mark_failed` kept stale fields. `mark_running` now `HDEL`s
+   `runId`, `finishedAt`, the seven count fields and `lastErrorClass`, then `HSET`s
+   `state`, `requestId`, `startedAt` (keeping `queuedAt`). `mark_failed` `HDEL`s
+   `runId` and all seven counts, then `HSET`s `state`, `finishedAt` and the
+   `_safe_class_name`-filtered `lastErrorClass` (keeping `requestId`/`queuedAt`/
+   `startedAt`). `mark_done` keeps its full overwriting mapping. All writes go
+   through `_call` and refresh the TTL.
+4. SIGTERM during retry backoff left state `running`. The consumer now best-effort
+   `mark_failed("ShutdownInterrupted")` before breaking the attempt loop; a
+   `QueueUnavailableError` there is logged by class name only and never escapes.
+   A clean stop before taking a request still writes nothing.
+5. A taken request could be lost if `mark_running` failed. `SyncQueue.requeue`
+   pushes the original `{request_id, requested_at}` payload back onto the requests
+   list. The consumer catches `QueueUnavailableError` from `mark_running`, logs only
+   class names (including a failed `requeue`), applies the normal capped outage
+   backoff, increments `outage_index` and continues without running a batch.
+
+Privacy is preserved: no payload, URL, id, body or error text is written or logged
+beyond the existing request-id and exception-class-name rules.
+
+**Regression tests added (fakes only, no Redis/network/DB/secrets)**
+
+- Web `client.test.ts`: `DEL STATUS_KEY` precedes `HSET`, `EXPIRE` follows with 600;
+  `lPush` and `hSet` failures delete both keys, return `redis_unavailable` and allow a
+  later queue; `already_queued` writes neither hash nor request. `FakeRedis` now
+  implements `expire` and accepts variadic `del`.
+- Worker `test_queue.py`: TTLs 7200/86400 and failure of `expire`/`hdel` mapping to
+  `QueueUnavailableError` without the URL; `mark_done` → `mark_running("req-2")`
+  clears `runId`/`finishedAt`/all counts and keeps `queuedAt`; `mark_done` →
+  `mark_failed("RuntimeError")` leaves no old run id/counts; `requeue` restores the
+  payload and its failure stays content-free; a fake `mark_done` hash uses exactly the
+  camelCase keys accepted by the web `parseSyncStatus` field set (key-name parity),
+  with the sentinels absent from the hash.
+- Worker `test_consumer.py`: `mark_running` failure requeues the same request, skips
+  the batch and processes it on the next `take`; `requeue` failure logs only class
+  names and still exits 0; SIGTERM during the first retry backoff yields exactly one
+  `mark_failed("ShutdownInterrupted")`, no further attempt and exit 0; failure of
+  that `mark_failed` is also class-name-only. Sentinels stay absent from events,
+  status and logs.
+
+**Verification — every command and exact result**
+
+| Command | Result |
+|---|---|
+| `git status --short`; `git --no-pager log --oneline -10` | clean tree; HEAD `022e961` (task 9 already committed) |
+| `docker build -t job-tracker-worker ./worker` | pass (rebuilt after formatting) |
+| `docker run --rm job-tracker-worker pytest` | pass — **173 passed, 11 skipped** (opt-in DB cases; baseline 161 passed) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | pass — All checks passed |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | pass — 35 files already formatted (first run flagged `test_queue.py`; formatted in-container, rebuilt image, re-ran) |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (includes `next build`) |
+| `docker run --rm job-tracker-web-builder npm test` | pass — **87 passed (13 files)**; baseline 84; pre-existing Vite config warning |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — no ESLint warnings/errors (only `next lint` deprecation notice) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+| `docker compose config --quiet`; `docker compose --profile queue config --quiet` | both pass (no output) |
+| `docker compose config --services` | `db`, `migrate`, `web`, `worker` |
+| `docker compose --profile queue config --services` | `db`, `migrate`, `web`, `worker`, `redis`, `queue-worker` |
+| `docker compose build web`; `docker compose --profile queue up -d redis`; `docker compose up -d web` | pass; `redis` healthy, `web` running, `migrate` exited 0 |
+| `POST /api/trpc/sync.request` (first, API form of "Sync now") | `queued: true`; `LLEN jobtracker:sync:requests` = `1`; `TTL jobtracker:sync:status` = `592` (not `-1`); `HGETALL` = only `state`/`requestId`/`queuedAt` |
+| a later `sync.request` while the marker existed | `already_queued`; no extra request written |
+| stale-hash smoke: `DEL jobtracker:sync:queued`, `HSET status runId old-run fetched 99 state done`, then `sync.request` | new queued hash contains only `state`/`requestId`/`queuedAt` (no `runId`/counts); TTL `576` |
+| cleanup | `DEL jobtracker:sync:requests jobtracker:sync:queued jobtracker:sync:status` → `3`; Redis stopped again; `db`/`web` left running and `migrate` left exited 0 as found |
+
+During the smoke, one `sync.request` returned `redis_unavailable` on the first POST
+after an idle gap and the immediately following POST succeeded; no URL or error text
+was logged or returned. The fakes cover the contract paths; this is the existing
+out-of-scope cached-client behaviour (NOTE 2 in `REVIEW.md`), not a new contract field.
+
+**Explicitly not run**
+
+- No `worker` or `queue-worker` compose service, no live Gmail/Ollama batch, no real
+  mailbox and no `secrets/` mount: both services mount `secrets/` and would read the
+  owner's mailbox. No queue consumer was started against Redis.
+- No schema/migration change or verification beyond confirming the files are
+  unchanged; no full `docker compose config`, no `docker compose exec db env`, no
+  `docker compose down -v`.
+
+**Files touched**
+
+- Edited: `web/src/server/sync/client.ts`, `web/src/server/sync/client.test.ts`,
+  `worker/src/worker/queue.py`, `worker/src/worker/consumer.py`,
+  `worker/tests/test_queue.py`, `worker/tests/test_consumer.py`, this file.
+- Unchanged: `web/src/server/sync/status.ts`, `status.test.ts`,
+  `SyncNowPanel.tsx`, `emails/page.tsx`, tRPC contracts/root/router, DB schema,
+  `web/drizzle/`, worker `pipeline/db/run/config/cli/scheduler` and all
+  Gmail/Ollama/extractor/filter/link/models/logging modules, compose bindings,
+  Dockerfiles, `.dockerignore`, `.env.example`, `README.md`, `SPEC.md`, `REVIEW.md`,
+  package manifests and every v1 code path. No new dependency, no contract change,
+  no migration and no task-10 feature.
+
+**Deviation:** `expire` is declared optional on the web `SyncRedis` interface and
+called with `?.` so the out-of-scope `status.test.ts` fake still satisfies the
+interface; the real node-redis client implements it and the Redis smoke confirms the
+600 s TTL. No out-of-scope file was edited. No `.env`/`secrets/` value was read or
+printed, and nothing was staged or committed.
+
+`### [x] 9` stays checked (task-9 behaviour is restored, not extended) and `### [ ] 10`
+stays unchecked: **task 10 remains blocked until `REVIEW.md` SHOULD FIX 1–5 are
+verified fixed** and re-reviewed. This session does not start task 10.
+
+---
+
 ## Review fixes — task 6 board + task 5 pagination
 
 All web checks ran in containers with the `job-tracker-web-builder` image; no host
