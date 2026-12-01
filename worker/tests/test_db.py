@@ -12,8 +12,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+import psycopg
 import pytest
 from psycopg.errors import UniqueViolation
+from psycopg.rows import dict_row
 from worker.config import Settings
 from worker.db import JobStore, is_link_conflict
 from worker.extractor import InvalidExtractionError, TransientExtractionError
@@ -318,3 +320,51 @@ def test_forced_link_conflict_still_marks_email_ok(db: tuple[JobStore, str]) -> 
         row = cur.fetchone()
     assert report.jobs_updated == 1 and report.jobs_inserted == 0
     assert row is not None and row["status"] == "ok"
+
+
+def test_mark_processed_is_visible_to_second_connection(db: tuple[JobStore, str]) -> None:
+    store, prefix = db
+    email_id = prefix + "mark-visible"
+    store.mark_processed(email_id, "skipped")
+    second: psycopg.Connection | None = None
+    try:
+        second = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+        with second.cursor() as cur:
+            cur.execute("SELECT status FROM processed_emails WHERE email_id = %s", (email_id,))
+            row = cur.fetchone()
+    finally:
+        if second is not None:
+            second.close()
+    assert row is not None and row["status"] == "skipped"
+
+
+def test_run_batch_persists_jobs_visible_to_second_connection(db: tuple[JobStore, str]) -> None:
+    _store, prefix = db
+    email_id = prefix + "persist-e2e"
+    extraction = _extraction(prefix)
+    run_batch(
+        _settings(),
+        gmail=FakeGmailClient([email_id], {email_id: raw_email(email_id)}),
+        store=None,
+        extract_fn=lambda _body: extraction,
+    )
+    second: psycopg.Connection | None = None
+    try:
+        second = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+        with second.cursor() as cur:
+            cur.execute("SELECT id FROM jobs WHERE email_id = %s", (email_id,))
+            jobs = cur.fetchall()
+            cur.execute("SELECT status FROM processed_emails WHERE email_id = %s", (email_id,))
+            ledger = cur.fetchone()
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM status_history WHERE job_id IN "
+                "(SELECT id FROM jobs WHERE email_id = %s)",
+                (email_id,),
+            )
+            history = cur.fetchone()
+    finally:
+        if second is not None:
+            second.close()
+    assert len(jobs) == 1
+    assert ledger is not None and ledger["status"] == "ok"
+    assert history is not None and history["n"] == 1

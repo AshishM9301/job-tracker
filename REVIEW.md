@@ -1,78 +1,65 @@
-# Review — task 10 opt-in Gmail drafts (working tree vs c83991e)
+# Review - working-tree fix 4 (worker commits) vs d1c5259
 
-Reviewed the task-10 set (auth helper, compose override, draft builder/server/UI, the
-edited docs/contracts/root/detail page) against `prompts/task-10.md` and `SPEC.md`.
-Read-only: no docker/python/node/npm/pip ran, so every `NOTES.md` result is **unverified**.
+Changes: `worker/src/worker/db.py` (autocommit + docstring), `worker/tests/test_db.py`
+(+2 opt-in DB tests), `NOTES.md`; untracked `prompts/fix-4.md` (task input) and this
+`REVIEW.md`. No docker/python/node/npm/pip ran, so the `NOTES.md` results are unverified.
 
 ## BLOCKER
 
-None.
+None. `autocommit=True` is the right fix: `Connection.transaction()` now issues a real
+BEGIN/COMMIT, nested calls become savepoints, and `mark_processed` outside a transaction
+commits immediately. `pipeline._process_one` still wraps the job upserts and the `ok`
+ledger row in one real transaction, so an email is never half-persisted.
 
 ## SHOULD FIX
 
-None. The token reader's "if `scopes` exists it must include compose" rule is exactly
-what `prompts/task-10.md` §6.3 prescribes, so the looser check is not a defect.
+None.
 
 ## NOTE
 
-1. `gmail.ts` 67-74: `composeTokenExists` uses F_OK `access()`, so a directory at the
-   bind-mount path (Docker creates one when the token is absent) reports `available:
-   true`; §6.5 mandates `fs.access`, but `stat().isFile()`/`R_OK` would be safer.
-2. `gmail.ts` 123-138 and 55-60/216-217: refresh network/timeout/5xx become
-   `DraftTokenError` ("not configured"), so a transient Google outage looks like broken
-   setup; a drafts 401 also leaves the cached token in place until expiry (~1 h). Mapping
-   transport failures separately and clearing on 401 would recover sooner.
-3. `gmail.ts` 94-97, 114-137: `token_uri` is taken from the token file unchanged, so a
-   tampered token file could send the refresh token/client secret to a non-Google host.
-   The task permits an optional `token_uri`; restricting it to `https:` (ideally the
-   Google host) is defence in depth.
-4. `create.ts` 100-115: single-flight is process-local, so two web processes can still
-   create two drafts for one job. This is the documented orphan limitation; it also
-   covers a DB error *after* Gmail succeeds, not only a crash.
-5. `scripts/gmail_compose_auth.py` 38-44 prints the full credentials path, while §6.1
-   asks for "one actionable line with class name only" (the path is not secret content).
-   The `--token` guard (34) also compares resolved paths case-sensitively, so a case
-   variant of `secrets/token.json` on Windows could bypass it.
-6. `web/.dockerignore` does not list `secrets`/`token*.json`. No live leak: the `web`
-   build context is `./web`, secrets live at the repo root, and root/worker
-   `.dockerignore` do exclude them. The prompt's "both `.dockerignore` files exclude
-   secrets" check is not literally true for `web`; report the context boundary instead.
-7. `web/src/app/jobs/[id]/page.tsx` 14-27: the server fetches the full job (with history)
-   only to read `applyEmail`/`draftId`, then `JobDetailView` fetches it again; a DB error
-   now yields a server error page. A narrow query or passing data down would avoid both.
-8. Tests are strong (real builder, fake fetch with sentinels, injected deps), but no case
-   exercises the real Drizzle conditional update (`create.ts` 51-58), none asserts the
-   refresh POST body fields (only the token URL), and the router error mapping is untested.
-9. `lib/drafts.ts` 48-52: a blank `title`/`company` throws "This job has no application
-   email.", which is misleading because the recipient may be valid; use a distinct fixed
-   message (only a generic toast is shown today).
-10. `contracts.ts` 205 adds `draftJobIdInputSchema` beyond §4's "two output schemas …
-    nothing else"; §6.5's `{ jobId }` input needs it, so it is benign.
-11. `SPEC.md` §0.6 still calls compose a "later" phase while §0.5/§13 now say implemented;
-    §0.6 was outside the allowed edit list, so this is a doc follow-up.
-12. `prompts/task-10.md` is modified; `NOTES.md` attributes it to the owner, which this
-    review cannot verify. Treated as workflow input, not app code.
-13. Live behaviour is **unverified**: a real draft, Gmail's acceptance of the MIME without
-    `From`/`Date`, and whether the `nextjs` (uid 1001) container can read a host `0600`
-    token mount on Linux. The override was only `config`-validated.
+1. `worker/tests/test_db.py` 341-370: `test_run_batch_persists_jobs_visible_to_second_connection`
+   uses `store=None`, so `run_batch` also processes retryable rows from the shared DB.
+   `FakeGmailClient.get_message` returns `None` for unknown ids and `_process_one` does not
+   guard, so a pre-existing `processed_emails(status='failed', attempts < 3)` row would
+   crash the batch and fail the test. Pre-existing pattern in `_fake_run`; safe only on the
+   prompt's empty DB. Consider making the fake raise `GmailMessageNotFoundError` for
+   unknown ids, or assert no retry rows in the fixture.
+2. `worker/tests/test_db.py` 325-338: the new visibility test covers `mark_processed("skipped")`
+   only. The `"failed"` path (whose attempts/retry ledger the bug also broke) has no
+   cross-connection test; existing tests assert it through the same connection.
+3. `worker/tests/test_db.py` 65, 137, 147, 175, 217, 231: `store.conn.commit()` is now a
+   no-op under autocommit (psycopg 3 no-op behavior; unverified here, NOTES reports 13
+   passed). The prompt says leave them; harmless but misleading.
+4. `worker/src/worker/db.py` 102: the fix relies on psycopg 3 `Connection.transaction()`
+   starting a real transaction in autocommit mode and `commit()` being a no-op when idle.
+   Both match the docs; no test asserts the absence of "idle in transaction", only the
+   resulting row visibility.
+5. `NOTES.md` fix-4 section: counts are internally consistent (`1 failed, 184 deselected`
+   before; `13 passed, 173 deselected` after; offline `173 passed, 13 skipped`) but
+   **unverified** here. The `assert 0 == 1` proof is an assertion, not a connection-state
+   capture.
+6. Scope: `worker/src/worker/db.py`, `worker/tests/test_db.py`, `NOTES.md` are the allowed
+   edit list. `prompts/fix-4.md` is untracked task input; `REVIEW.md` is the reviewer
+   artifact. No `pipeline.py`, consumer/scheduler, SQL, schema, migration, dependency, web
+   or drafts file changed.
 
 ## Verified by inspection
 
-- **Privacy:** no subject, body, recipient or token is logged or returned in an error; the
-  router logs only `[procedure] <ErrorClass>`, errors use fixed messages, and only
-  `jobs.draft_id` + `updated_at` are written. Tests use `.invalid` sentinels; docs/tests
-  contain only fake addresses.
-- **Secrets/scope:** the compose token is separate (`secrets/token.compose.json`); the
-  helper requests exactly `gmail.compose`; the worker's `gmail.readonly` path and
-  `scripts/gmail_auth.py` are untouched; `.gitignore` covers `token.*.json`; the base
-  `web` service has no secrets mount and the override mounts only the compose token.
-- **No send path and spec:** grep found no `messages/send`, `drafts/send`, `gmail.send` or
-  `mailto:`; the only Gmail URL is the `…/users/me/drafts` constant. Worker/pipeline/
-  `db.py`/schema/migrations are unchanged and `draft_id` exists in `0000`; the update is
-  conditional on `draft_id IS NULL`, a second sequential call returns the stored id with no
-  Gmail call, Gmail failure writes nothing, SQL is parameterised.
-- **Scope:** every created/edited application file is on the task-10 allowed list (the
-  prompt file is the only exception, per NOTES).
+- **Fix correctness:** `_process_one`'s `with store.transaction()` is now a real
+  BEGIN/COMMIT; `upsert_jobs`'s nested `transaction()` is a savepoint there and a real
+  transaction standalone; the `jobs_link_unique` fallback rolls back cleanly and continues;
+  `mark_processed` outside a transaction commits.
+- **Spec invariants unchanged:** SQL strings, fill-empty upserts (never `status`, `notes`,
+  `applied_at`, `draft_id`), fixed lookback, retry `< 3`, per-source dedupe, and the
+  transient-no-ledger / invalid-LLM-failed paths are untouched. Re-running a batch still
+  filters via `is_processed` and idempotent upserts, so no duplicate jobs/history.
+- **Privacy/secrets:** no new logging; tests use only fake `example.com`/`linkedin.com`
+  data and print no rows; the second connection reads `os.environ["DATABASE_URL"]` as
+  instructed and never prints it; no `.env`/`secrets/` access; `.gitignore`/`.dockerignore`
+  unchanged; the worker remains `gmail.readonly`.
+- **Failure isolation:** per-email Gmail/extraction errors still return early, and the real
+  per-email transaction means a DB error rolls that email back (DB failures still abort the
+  batch, as documented).
 
 **Verdict: SAFE TO COMMIT.**
 

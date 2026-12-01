@@ -1,5 +1,11 @@
 """Postgres access for the worker (psycopg 3, raw parameterized SQL).
 
+The connection is opened with ``autocommit=True``, so no statement starts an
+implicit transaction. Persistence boundaries are explicit: ``transaction()``
+issues a real ``BEGIN``/``COMMIT`` and nested calls become savepoints, while
+statements outside a transaction commit immediately. The pipeline wraps one
+email's job upserts and its ledger row in exactly one such transaction.
+
 The worker never runs migrations and never issues DDL. All writes are
 idempotent: ON CONFLICT for jobs and processed_emails, guarded insert for
 status_history. Email bodies, subjects and senders are never written here.
@@ -92,7 +98,9 @@ class JobStore:
     @property
     def conn(self) -> psycopg.Connection:
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self._settings.database_url, row_factory=dict_row)
+            self._conn = psycopg.connect(
+                self._settings.database_url, row_factory=dict_row, autocommit=True
+            )
         return self._conn
 
     def close(self) -> None:

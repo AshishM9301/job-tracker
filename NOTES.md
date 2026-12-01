@@ -2,7 +2,8 @@
 
 ## Current status
 
-**Tasks 1–9 complete.** The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–9 complete. Fix 4 (worker commits) applied.** The stack builds and runs:
+`db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page, and `/emails` with the optional
 manual-sync panel. `jobs.list`, `jobs.stats`, `jobs.exportCsv`, `jobs.byId`,
@@ -12,17 +13,90 @@ status changes append exactly one history row and set `applied_at` on the first
 worker pipeline and scheduler are implemented and covered by offline and opt-in DB
 tests. The task 8 security review is complete and every check is green. Task 9 adds
 the optional Redis queue, the "Sync now" action, a bounded-retry consumer and run
-status in the UI; all worker/web/compose checks are green.
+status in the UI; all worker/web/compose checks are green. Fix 4 opens the worker's
+Postgres connection with `autocommit=True`, so `transaction()` issues a real
+`BEGIN`/`COMMIT` and every synced email persists in one explicit transaction that the
+web app can see.
 
 Task 10 (opt-in Gmail drafts) is **implemented and verified offline**: separate
 compose scope/token, server-built preview, one draft per job stored in `jobs.draft_id`,
 and no send path. Its checkbox stays unchecked because the live draft must be created
-and reviewed by the owner. Live read-only Gmail access is still pending owner action.
+and reviewed by the owner. Live read-only Gmail access is still pending owner action,
+and the live draft verification is blocked until jobs actually persist (fix 4).
 
-Next action: **owner action** — run `python scripts/gmail_compose_auth.py`, opt in with
+Next action: **owner action** — rebuild and restart the worker
+(`docker compose up -d --build worker`) and run one sync; jobs then appear on `/`.
+After that, run `python scripts/gmail_compose_auth.py`, opt in with
 `docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
 draft on a job detail page, and verify it appears exactly once in Gmail before sending
 manually. No automated send exists or is planned.
+
+---
+
+## Session notes — fix 4 (worker commits)
+
+**Root cause.** `JobStore.conn` called `psycopg.connect(...)` with the default
+`autocommit=False`. The pipeline's first statements are SELECTs
+(`list_retryable_failed_ids`, `is_processed`), so psycopg opened an implicit
+transaction; `Connection.transaction()` then created a **savepoint** instead of
+issuing `BEGIN`/`COMMIT` and only released it on exit. `run_batch`'s
+`finally: store.close()` therefore rolled back the whole batch, while the logged
+counts came from in-memory `BatchReport` fields.
+
+**Evidence (from the live database).** A batch logged `fetched=163 …
+jobs_inserted=320 jobs_updated=130 duration=1991.98s`, but `jobs.stats` and `psql`
+showed `count(*) = 0` for `jobs`, `processed_emails` and `status_history`.
+`pg_stat_user_tables` for `jobs` showed `n_tup_ins=334`, `n_tup_del=11`,
+`n_dead_tup=0`, `relpages=14` (rows inserted, no DELETE/TRUNCATE), and
+`pg_stat_activity` showed the worker connection **"idle in transaction"**
+immediately after `INSERT INTO processed_emails`.
+
+**Before/after proof.** `test_run_batch_persists_jobs_visible_to_second_connection`
+failed on the unfixed code with `assert 0 == 1` (0 job rows visible from a second
+connection) and passes after the fix; the second connection now sees the job, the
+`processed_emails(status='ok')` row and exactly one `status_history` row.
+
+**Why the existing DB tests missed it.** The `db` fixture called
+`store.conn.commit()` manually and every assertion read through the **same**
+connection, so uncommitted rows looked correct. The web app reads through a
+different connection, which is why the UI stayed empty.
+
+**Fix.** `psycopg.connect(..., row_factory=dict_row, autocommit=True)` in
+`JobStore` and an updated `db.py` module docstring. `pipeline._process_one`'s
+`with store.transaction():` still wraps the job upserts and the `ok` ledger row in
+one real transaction per email; `upsert_jobs`'s nested transaction is now a
+savepoint there and a real transaction when called standalone. The `jobs_link_unique`
+savepoint fallback, the SQL strings, upsert/fill-empty rules, retry and dedupe logic
+are unchanged. No explicit `commit()`/`rollback()` calls were added and no pool was
+introduced. The existing `store.conn.commit()` calls in `test_db.py` are harmless
+no-ops under autocommit and were left in place.
+
+**Files edited.** `worker/src/worker/db.py`, `worker/tests/test_db.py` (two opt-in
+regression tests), `NOTES.md`. Unchanged: `worker/src/worker/pipeline.py`, the
+consumer/scheduler/run/cli/config, every SQL string, the schema and migrations,
+dependencies, the web app and the task-10 drafts feature.
+
+**Commands and results (all from the repo root).**
+
+- Before fix, new test only:
+  `docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -k persists_jobs_visible_to_second_connection -q`
+  → `1 failed, 184 deselected` (`assert 0 == 1`; 0 rows from the second connection).
+- After fix, full opt-in DB suite:
+  `docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q`
+  → `13 passed, 173 deselected`.
+- Offline: `docker build -t job-tracker-worker ./worker`,
+  `docker run --rm job-tracker-worker pytest` → `173 passed, 13 skipped`.
+- `docker run --rm job-tracker-worker ruff check --no-cache .` → `All checks passed!`
+- `docker run --rm job-tracker-worker ruff format --check --no-cache .` →
+  `35 files already formatted`.
+
+No `.env` or `secrets/` value was read or printed, no live Gmail or Ollama call ran,
+no batch or compose `worker`/`queue-worker` service was started, and nothing was
+committed or staged. The pre-existing empty tables were not deleted or repaired.
+
+**Owner follow-up.** Rebuild/restart the worker and run one sync; the jobs then
+appear on `/`. Task 10's live draft verification stays pending owner action and is
+blocked until jobs actually persist.
 
 ---
 
