@@ -1,15 +1,15 @@
-# Review - working-tree fix 4 (worker commits) vs d1c5259
+# Review - working-tree fix 5 (HTML links) vs ff64870
 
-Changes: `worker/src/worker/db.py` (autocommit + docstring), `worker/tests/test_db.py`
-(+2 opt-in DB tests), `NOTES.md`; untracked `prompts/fix-4.md` (task input) and this
-`REVIEW.md`. No docker/python/node/npm/pip ran, so the `NOTES.md` results are unverified.
+Changes: `worker/src/worker/gmail_client.py`, `worker/tests/test_gmail_client.py`,
+`SPEC.md` (7.2 step 3 + decision 28 only) and `NOTES.md`; untracked `prompts/fix-5.md`
+is task input; `REVIEW.md` is the reviewer artifact. No docker/python/node/npm/pip ran,
+so the `NOTES.md` results (24/179 passed, 13 skipped, ruff) are **unverified**.
 
 ## BLOCKER
 
-None. `autocommit=True` is the right fix: `Connection.transaction()` now issues a real
-BEGIN/COMMIT, nested calls become savepoints, and `mark_processed` outside a transaction
-commits immediately. `pipeline._process_one` still wraps the job upserts and the `ok`
-ledger row in one real transaction, so an email is never half-persisted.
+None. The fix only changes the text handed to the extractor; `db.py`, `pipeline.py`,
+`link.py`, the schema/migrations and the task-10 drafts feature are untouched, and the
+committed autocommit fix is unchanged.
 
 ## SHOULD FIX
 
@@ -17,49 +17,54 @@ None.
 
 ## NOTE
 
-1. `worker/tests/test_db.py` 341-370: `test_run_batch_persists_jobs_visible_to_second_connection`
-   uses `store=None`, so `run_batch` also processes retryable rows from the shared DB.
-   `FakeGmailClient.get_message` returns `None` for unknown ids and `_process_one` does not
-   guard, so a pre-existing `processed_emails(status='failed', attempts < 3)` row would
-   crash the batch and fail the test. Pre-existing pattern in `_fake_run`; safe only on the
-   prompt's empty DB. Consider making the fake raise `GmailMessageNotFoundError` for
-   unknown ids, or assert no retry rows in the fixture.
-2. `worker/tests/test_db.py` 325-338: the new visibility test covers `mark_processed("skipped")`
-   only. The `"failed"` path (whose attempts/retry ledger the bug also broke) has no
-   cross-connection test; existing tests assert it through the same connection.
-3. `worker/tests/test_db.py` 65, 137, 147, 175, 217, 231: `store.conn.commit()` is now a
-   no-op under autocommit (psycopg 3 no-op behavior; unverified here, NOTES reports 13
-   passed). The prompt says leave them; harmless but misleading.
-4. `worker/src/worker/db.py` 102: the fix relies on psycopg 3 `Connection.transaction()`
-   starting a real transaction in autocommit mode and `commit()` being a no-op when idle.
-   Both match the docs; no test asserts the absence of "idle in transaction", only the
-   resulting row visibility.
-5. `NOTES.md` fix-4 section: counts are internally consistent (`1 failed, 184 deselected`
-   before; `13 passed, 173 deselected` after; offline `173 passed, 13 skipped`) but
-   **unverified** here. The `assert 0 == 1` proof is an assertion, not a connection-state
-   capture.
-6. Scope: `worker/src/worker/db.py`, `worker/tests/test_db.py`, `NOTES.md` are the allowed
-   edit list. `prompts/fix-4.md` is untracked task input; `REVIEW.md` is the reviewer
-   artifact. No `pipeline.py`, consumer/scheduler, SQL, schema, migration, dependency, web
-   or drafts file changed.
+1. `gmail_client.py` 68-90: `_add_link` runs for **every** non-skipped start tag, not only
+   `<a>`, so `<link>`/`<area>` `href` values (e.g. a body-level stylesheet or CDN URL) can
+   enter the `Links:` block and reach the extractor. Gate the call on `tag.casefold() == "a"`
+   (or pass the tag) to match the prompt's "anchor targets" wording.
+2. `gmail_client.py` 320-325: the fallback is suppressed by **any** `http(s)` in the chosen
+   body. An HTML-only alert whose visible text also contains a "view in browser"/unsubscribe
+   URL still loses its job anchors. This matches SPEC/prompt wording, but conflicts with the
+   prompt's stated goal; appending only links not already present would be safer.
+3. `gmail_client.py` 321-323: the `http(s)` check runs on the untruncated body, so a URL after
+   char 12 000 suppresses the block and is then cut away by line 325. Check the truncated body
+   (`body[:MAX_BODY_CHARS]`) instead.
+4. `gmail_client.py` 321: `body.casefold()` copies the whole plain part (up to Gmail's message
+   limit) before slicing; slice first. `_collect_html` (121-136) now parses every HTML part
+   (previously only the first) and `_seen_links` grows with distinct anchors — bounded only by
+   message size.
+5. `gmail_client.py` 117-118: `_strip_html` is now dead code (no caller, no test import);
+   remove it or keep it deliberately for the anchor-free path.
+6. Capping in `get_message` (325) happens before `pipeline.is_candidate` (71), which keyword-
+   matches the body: a keyword past char 12 000 in a long plain body no longer qualifies the
+   email, while the added `Links:` URLs can now qualify one. Filtering behaviour changes for
+   edge cases; sender allowlists normally cover this.
+7. Tests are real (actual parser, real `normalize_link`, fake transport) and cover the Naukri
+   path and caps. Missing: `href` inside `<script>/<style>/<head>` is ignored; non-`<a>` `href`
+   is ignored; HTML text already containing a URL; exact 2 000-char URL boundary; uppercase
+   scheme in the plain body.
+8. Privacy/secrets: no new logging or error text carries a URL/body; test URLs are synthetic.
+   Real job URLs reach Ollama and `jobs.link` by design (normalized by the unchanged
+   `link.py`, which drops known tracking params for all hosts). No `.env`/`secrets/` access.
+9. Docs: only SPEC 7.2 step 3 and decision 28 changed, as allowed; the claims in `NOTES.md`
+   are unverified here, though test 1's before-fix assertion is consistent with the old code.
+10. Scope: `gmail_client.py`, `test_gmail_client.py`, `SPEC.md` (allowed sections),
+    `NOTES.md`; `prompts/fix-5.md` is untracked task input; no other file changed.
 
 ## Verified by inspection
 
-- **Fix correctness:** `_process_one`'s `with store.transaction()` is now a real
-  BEGIN/COMMIT; `upsert_jobs`'s nested `transaction()` is a savepoint there and a real
-  transaction standalone; the `jobs_link_unique` fallback rolls back cleanly and continues;
-  `mark_processed` outside a transaction commits.
-- **Spec invariants unchanged:** SQL strings, fill-empty upserts (never `status`, `notes`,
-  `applied_at`, `draft_id`), fixed lookback, retry `< 3`, per-source dedupe, and the
-  transient-no-ledger / invalid-LLM-failed paths are untouched. Re-running a batch still
-  filters via `is_processed` and idempotent upserts, so no duplicate jobs/history.
-- **Privacy/secrets:** no new logging; tests use only fake `example.com`/`linkedin.com`
-  data and print no rows; the second connection reads `os.environ["DATABASE_URL"]` as
-  instructed and never prints it; no `.env`/`secrets/` access; `.gitignore`/`.dockerignore`
-  unchanged; the worker remains `gmail.readonly`.
-- **Failure isolation:** per-email Gmail/extraction errors still return early, and the real
-  per-email transaction means a DB error rolls that email back (DB failures still abort the
-  batch, as documented).
+- **Link capture:** only stripped `http://`/`https://` values with a non-empty host pass;
+  `mailto:`, `javascript:`, fragments and relative URLs are rejected; exact dedupe, 200-link
+  and 2 000-char caps hold; parsing errors still yield an empty body as before.
+- **Cap math:** `_with_links` reserves `header + links` inside 12 000 and slices only the prose,
+  so the final body is `<= 12 000` and the block is intact; anchor-free HTML output is byte-
+  identical (`Hello & welcome`), and `text/plain` still wins when present.
+- **Spec invariants:** no change to transient-no-ledger, invalid-LLM `failed`+`attempts`,
+  fixed lookback, fill-empty-only upserts, link-conflict fallback or per-source dedupe keys.
+- **Idempotency:** already-`ok` emails remain skipped; the 11 stale Naukri rows stay
+  `link NULL` (documented owner decision), and no row is written by this change.
+- **Failure isolation:** per-email error handling is untouched; a bad HTML part cannot stop a
+  batch.
+- **SQL:** none added or changed, so parameterization is unaffected.
 
 **Verdict: SAFE TO COMMIT.**
 

@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 MAX_MESSAGES_PER_RUN = 500
 PAGE_SIZE = 100
+MAX_HREFS = 200
+MAX_URL_CHARS = 2_000
+MAX_BODY_CHARS = 12_000  # mirrors extractor.MAX_BODY_CHARS
 
 
 class GmailError(RuntimeError):
@@ -58,11 +61,33 @@ class _HTMLText(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.chunks: list[str] = []
+        self.links: list[str] = []
+        self._seen_links: set[str] = set()
         self._depth = 0
+
+    def _add_link(self, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth:
+            return
+        for name, value in attrs:
+            if str(name).casefold() != "href" or not value:
+                continue
+            url = value.strip()
+            scheme = url.casefold()
+            if not (scheme.startswith("http://") or scheme.startswith("https://")):
+                break
+            host = scheme.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            if not host or len(url) > MAX_URL_CHARS or url in self._seen_links:
+                break
+            self._seen_links.add(url)
+            if len(self.links) < MAX_HREFS:
+                self.links.append(url)
+            break
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.casefold() in self._SKIPPED:
             self._depth += 1
+        else:
+            self._add_link(attrs)
 
     def handle_endtag(self, tag: str) -> None:
         if tag.casefold() in self._SKIPPED and self._depth:
@@ -78,14 +103,55 @@ def _decode_body(data: str) -> str:
     return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
 
 
-def _strip_html(markup: str) -> str:
+def _html_text_and_links(markup: str) -> tuple[str, list[str]]:
     parser = _HTMLText()
     try:
         parser.feed(markup)
         parser.close()
     except (ValueError, AssertionError):
-        return ""
-    return html.unescape(" ".join("".join(parser.chunks).split()))
+        return "", []
+    text = html.unescape(" ".join("".join(parser.chunks).split()))
+    return text, parser.links
+
+
+def _strip_html(markup: str) -> str:
+    return _html_text_and_links(markup)[0]
+
+
+def _collect_html(parts: list[str]) -> tuple[str, list[str]]:
+    """Visible text of the first part, plus deduped links from every part."""
+    text = ""
+    links: list[str] = []
+    seen: set[str] = set()
+    for index, piece in enumerate(parts):
+        piece_text, piece_links = _html_text_and_links(piece)
+        if index == 0:
+            text = piece_text
+        for link in piece_links:
+            if link in seen:
+                continue
+            seen.add(link)
+            if len(links) < MAX_HREFS:
+                links.append(link)
+    return text, links
+
+
+def _with_links(body: str, links: list[str]) -> str:
+    """Append a Links block, reserving its space inside the body cap."""
+    header = "\n\nLinks:\n"
+    room = MAX_BODY_CHARS - len(header)
+    lines: list[str] = []
+    used = 0
+    for link in links:
+        addition = len(link) + (1 if lines else 0)
+        if used + addition > room:
+            break
+        lines.append(link)
+        used += addition
+    if not lines:
+        return body[:MAX_BODY_CHARS]
+    block = header + "\n".join(lines)
+    return body[: MAX_BODY_CHARS - len(block)] + block
 
 
 def _walk_parts(part: dict[str, Any], plain: list[str], markup: list[str]) -> None:
@@ -250,7 +316,13 @@ class GmailClient:
         plain: list[str] = []
         markup: list[str] = []
         _walk_parts(message, plain, markup)
-        body = plain[0] if plain else (_strip_html(markup[0]) if markup else "")
+        html_text, links = _collect_html(markup)
+        body = plain[0] if plain else html_text
+        folded = body.casefold()
+        if links and "http://" not in folded and "https://" not in folded:
+            body = _with_links(body, links)
+        else:
+            body = body[:MAX_BODY_CHARS]
         return RawEmail(
             email_id=email_id,
             sender=headers.get("from", ""),

@@ -2,8 +2,8 @@
 
 ## Current status
 
-**Tasks 1–9 complete. Fix 4 (worker commits) applied.** The stack builds and runs:
-`db` is healthy, `migrate` applies
+**Tasks 1–9 complete. Fix 4 (worker commits) and fix 5 (HTML links preserved) applied.**
+The stack builds and runs: `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page, and `/emails` with the optional
 manual-sync panel. `jobs.list`, `jobs.stats`, `jobs.exportCsv`, `jobs.byId`,
@@ -16,7 +16,8 @@ the optional Redis queue, the "Sync now" action, a bounded-retry consumer and ru
 status in the UI; all worker/web/compose checks are green. Fix 4 opens the worker's
 Postgres connection with `autocommit=True`, so `transaction()` issues a real
 `BEGIN`/`COMMIT` and every synced email persists in one explicit transaction that the
-web app can see.
+web app can see. Fix 5 keeps `http(s)` `<a href>` targets from HTML mail in the body
+handed to the extractor, so HTML-only alerts (notably Naukri) can produce real links.
 
 Task 10 (opt-in Gmail drafts) is **implemented and verified offline**: separate
 compose scope/token, server-built preview, one draft per job stored in `jobs.draft_id`,
@@ -30,6 +31,81 @@ After that, run `python scripts/gmail_compose_auth.py`, opt in with
 `docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
 draft on a job detail page, and verify it appears exactly once in Gmail before sending
 manually. No automated send exists or is planned.
+
+---
+
+## Session notes — fix 5 (HTML links preserved)
+
+**Live evidence (read-only query).**
+
+| source | jobs | with link | link NULL |
+|---|---|---|---|
+| naukri | 11 | 0 | **11** |
+| indeed | 10 | 10 | 0 |
+| wellfound | 5 | 5 | 0 |
+| linkedin | 4 | 3 | 1 |
+| other | 1 | 0 | 1 |
+
+All 11 Naukri rows came from one email (`1a230a2d3b9f7965`, ledger `ok`), each with
+`link NULL` and a `text:` dedupe key; the other two NULL links are one-off missing
+URLs, not a digest-wide loss.
+
+**Root cause.** `worker/src/worker/gmail_client.py` stripped HTML with `_HTMLText`,
+whose `handle_starttag` only tracked `<script>/<style>/<head>` and ignored `href`.
+`get_message` used the `text/plain` part when present and otherwise the stripped
+HTML, so an HTML-only message (or a plain stub without URLs) gave the extractor
+titles, companies and locations but no URL. Prompt rule 5 then correctly returned
+`link: null`, and `normalize_link(None, …)` stored `link = NULL` with a `text:` key.
+`link.py` already handles Naukri path ids and `jobId` query parameters; the URL
+simply never reached it.
+
+**Before/after proof.** The new `test_html_only_body_keeps_anchor_targets` failed on
+the unfixed code with
+`AssertionError: assert ('https://www.naukri.com/job-listings-data-analyst-acme-10000001' in 'ApplyEmailJSTopRelative')`
+— the href was dropped from the body. After the fix the Gmail client test file
+passes (24 passed); the body contains the Naukri URL and `Apply`, and excludes
+`mailto:`, `javascript:`, `#top` and relative targets.
+
+**Fix and limits.** `_HTMLText` now collects `http(s)` anchor targets during the
+existing tag pass: stripped, exact-deduplicated, capped at **200** URLs and
+**2 000** characters per URL, skipped inside `<script>/<style>/<head>` and for
+`mailto:`, `tel:`, `javascript:`, `data:`, fragments and relative URLs. `get_message`
+still prefers `text/plain`; it appends one `Links:` block only when the chosen body
+contains no `http://`/`https://` and links were found, and caps the final body at
+**12 000** characters (`MAX_BODY_CHARS`, mirroring `extractor.MAX_BODY_CHARS`) with
+the `Links:` block never cut. Anchor-free HTML output is unchanged
+(`Hello &amp; welcome` → `Hello & welcome`). Bodies and URLs stay in memory only.
+
+**Files edited.** `worker/src/worker/gmail_client.py`,
+`worker/tests/test_gmail_client.py`, `SPEC.md` (§7.2 step 3 and new decision 28 in
+§12 only), `NOTES.md`. Unchanged: `extractor.py` (prompt rules, including rule 5),
+`link.py`, `pipeline.py`, `db.py`, the consumer/scheduler, the schema and migrations,
+dependencies, the web app and the task-10 drafts feature. `REVIEW.md` untouched.
+
+**Commands and results.**
+
+- `docker build -t job-tracker-worker ./worker` → image built.
+- Before fix: `docker run --rm job-tracker-worker pytest tests/test_gmail_client.py -q -k keeps_anchor_targets`
+  → `1 failed, 18 deselected` (assertion above).
+- After fix: `docker run --rm job-tracker-worker pytest tests/test_gmail_client.py -q`
+  → `24 passed`.
+- `docker run --rm job-tracker-worker pytest` → `179 passed, 13 skipped`.
+- `docker run --rm job-tracker-worker ruff check --no-cache .` → `All checks passed!`
+- `docker run --rm job-tracker-worker ruff format --check --no-cache .` →
+  `35 files already formatted`.
+
+No `.env` or `secrets/` value was read or printed, no live Gmail or Ollama call ran,
+no worker/queue-worker service or batch was started, no row was written, updated or
+deleted, and nothing was committed or staged.
+
+**Stale rows / owner decision.** The 11 existing Naukri rows keep `link NULL`. Their
+source email is already in `processed_emails` with status `ok`, so the next sync
+skips it (`is_processed`); this fix affects future emails only. `SPEC.md` §5.1
+already records the accepted limitation that a job first seen without a link
+(`text:` key) and later with one (`naukri:<id>` key) becomes two rows: re-processing
+that email would add 11 new linked rows next to the 11 link-less ones. Nothing was
+merged or deleted; that is the owner's decision. Live proof requires a **future**
+Naukri alert — the mailbox was not read in this session.
 
 ---
 

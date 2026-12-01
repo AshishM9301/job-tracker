@@ -15,6 +15,7 @@ from worker.gmail_client import (
     GmailMessageNotFoundError,
     GmailTransientError,
 )
+from worker.link import normalize_link
 
 from tests.fakes import FakeGmailService
 
@@ -183,3 +184,79 @@ def test_close_only_touches_a_service_created_here(tmp_path: Path) -> None:
     injected = FakeGmailService([])
     _client(injected, tmp_path).close()
     assert injected.closed is False
+
+
+def test_html_only_body_keeps_anchor_targets(tmp_path: Path) -> None:
+    url = "https://www.naukri.com/job-listings-data-analyst-acme-10000001"
+    markup = (
+        f'<html><body><p><a href="{url}">Apply</a></p>'
+        '<a href="mailto:jobs@example.com">Email</a>'
+        '<a href="javascript:void(0)">JS</a>'
+        '<a href="#top">Top</a>'
+        '<a href="/jobs/123">Relative</a>'
+        "</body></html>"
+    )
+    service = FakeGmailService([], {"m1": _message([], [_part("text/html", markup)])})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert url in body and "Apply" in body
+    assert "mailto:" not in body
+    assert "javascript:" not in body and "#top" not in body and "/jobs/123" not in body
+
+
+def test_html_links_are_deduped_and_capped(tmp_path: Path) -> None:
+    duplicate = "https://x.co/dup"
+    markup = f'<a href="{duplicate}">A</a>' * 2
+    markup += "".join(f'<a href="https://x.co/{index}">A</a>' for index in range(205))
+    markup += f'<a href="https://x.co/{"a" * 2_001}">Long</a>'
+    service = FakeGmailService([], {"m1": _message([], [_part("text/html", markup)])})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert body.count(duplicate) == 1
+    assert body.count("https://x.co/") == 200
+    assert "a" * 2_001 not in body
+
+
+def test_stub_plain_body_gains_html_links(tmp_path: Path) -> None:
+    plain_text = "View this alert in your browser."
+    url = "https://www.naukri.com/job-listings-data-analyst-acme-10000001"
+    markup = f'<html><body><a href="{url}">Apply</a></body></html>'
+    message = _message([], [_part("text/plain", plain_text), _part("text/html", markup)])
+    service = FakeGmailService([], {"m1": message})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert plain_text in body and url in body
+
+
+def test_plain_body_with_urls_is_unchanged(tmp_path: Path) -> None:
+    plain_text = "See https://jobs.example.test/view/42 for details."
+    markup = '<a href="https://www.naukri.com/job-listings-x-10000001">Apply</a>'
+    message = _message([], [_part("text/plain", plain_text), _part("text/html", markup)])
+    service = FakeGmailService([], {"m1": message})
+    assert _client(service, tmp_path).get_message("m1").body == plain_text
+
+
+def test_body_cap_never_cuts_links_block(tmp_path: Path) -> None:
+    plain_text = "x" * 12_000
+    markup = '<a href="https://x.co/cap">Apply</a>'
+    message = _message([], [_part("text/plain", plain_text), _part("text/html", markup)])
+    service = FakeGmailService([], {"m1": message})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert len(body) <= 12_000
+    assert "Links:" in body and body.endswith("https://x.co/cap")
+
+
+def test_naukri_url_from_html_normalizes(tmp_path: Path) -> None:
+    markup = (
+        '<a href="https://www.naukri.com/job-listings-data-analyst-acme-10000001">Apply</a>'
+        '<a href="https://www.naukri.com/job-listings?jobId=778899&amp;trk=mail">View</a>'
+    )
+    service = FakeGmailService([], {"m1": _message([], [_part("text/html", markup)])})
+    body = _client(service, tmp_path).get_message("m1").body
+    urls = [word for word in body.split() if word.startswith("https://www.naukri.com/")]
+    assert len(urls) == 2
+    assert normalize_link(urls[0], "Data Analyst", "Acme", "Hyderabad") == (
+        "https://www.naukri.com/job-listings-data-analyst-acme-10000001",
+        "naukri:10000001",
+    )
+    assert normalize_link(urls[1], "Data Analyst", "Acme", "Hyderabad") == (
+        "https://www.naukri.com/job-listings?jobId=778899",
+        "naukri:778899",
+    )
