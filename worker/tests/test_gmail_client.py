@@ -225,12 +225,53 @@ def test_stub_plain_body_gains_html_links(tmp_path: Path) -> None:
     assert plain_text in body and url in body
 
 
-def test_plain_body_with_urls_is_unchanged(tmp_path: Path) -> None:
+def test_plain_body_with_unrelated_url_gains_missing_anchor(tmp_path: Path) -> None:
     plain_text = "See https://jobs.example.test/view/42 for details."
-    markup = '<a href="https://www.naukri.com/job-listings-x-10000001">Apply</a>'
+    job_url = "https://www.naukri.com/job-listings-x-10000001"
+    markup = f'<a href="{job_url}">Apply</a>'
     message = _message([], [_part("text/plain", plain_text), _part("text/html", markup)])
     service = FakeGmailService([], {"m1": message})
-    assert _client(service, tmp_path).get_message("m1").body == plain_text
+    body = _client(service, tmp_path).get_message("m1").body
+    assert body.startswith(plain_text)
+    assert body.count("https://jobs.example.test/view/42") == 1
+    assert job_url in body and body.count(job_url) == 1
+
+
+def test_non_anchor_hrefs_are_ignored(tmp_path: Path) -> None:
+    markup = (
+        '<link rel="stylesheet" href="https://cdn.example.test/style.css">'
+        '<area href="https://cdn.example.test/area">'
+        '<a href="https://jobs.example.test/view/1">Apply</a>'
+    )
+    service = FakeGmailService([], {"m1": _message([], [_part("text/html", markup)])})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert "https://jobs.example.test/view/1" in body
+    assert "cdn.example.test" not in body
+
+
+def test_anchors_inside_script_and_style_are_ignored(tmp_path: Path) -> None:
+    markup = (
+        '<script><a href="https://cdn.example.test/script">x</a></script>'
+        '<style><a href="https://cdn.example.test/style">y</a></style>'
+        '<head><a href="https://cdn.example.test/head">z</a></head>'
+        '<a href="https://jobs.example.test/view/1">Apply</a>'
+    )
+    service = FakeGmailService([], {"m1": _message([], [_part("text/html", markup)])})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert "https://jobs.example.test/view/1" in body
+    assert "cdn.example.test" not in body
+
+
+def test_url_after_body_cap_does_not_suppress_links_block(tmp_path: Path) -> None:
+    late_url = "https://jobs.example.test/view/999"
+    plain_text = "x" * 12_000 + late_url
+    job_url = "https://www.naukri.com/job-listings-x-10000001"
+    markup = f'<a href="{job_url}">Apply</a>'
+    message = _message([], [_part("text/plain", plain_text), _part("text/html", markup)])
+    service = FakeGmailService([], {"m1": message})
+    body = _client(service, tmp_path).get_message("m1").body
+    assert len(body) <= 12_000
+    assert job_url in body and late_url not in body
 
 
 def test_body_cap_never_cuts_links_block(tmp_path: Path) -> None:

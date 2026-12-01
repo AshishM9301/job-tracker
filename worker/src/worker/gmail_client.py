@@ -16,6 +16,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
+from worker.url_safety import is_safe_http_url, safe_links
+
 logger = logging.getLogger(__name__)
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
@@ -76,7 +78,12 @@ class _HTMLText(HTMLParser):
             if not (scheme.startswith("http://") or scheme.startswith("https://")):
                 break
             host = scheme.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-            if not host or len(url) > MAX_URL_CHARS or url in self._seen_links:
+            if (
+                not host
+                or len(url) > MAX_URL_CHARS
+                or not is_safe_http_url(url)
+                or url in self._seen_links
+            ):
                 break
             self._seen_links.add(url)
             if len(self.links) < MAX_HREFS:
@@ -84,9 +91,10 @@ class _HTMLText(HTMLParser):
             break
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.casefold() in self._SKIPPED:
+        name = tag.casefold()
+        if name in self._SKIPPED:
             self._depth += 1
-        else:
+        elif name == "a":
             self._add_link(attrs)
 
     def handle_endtag(self, tag: str) -> None:
@@ -317,12 +325,12 @@ class GmailClient:
         markup: list[str] = []
         _walk_parts(message, plain, markup)
         html_text, links = _collect_html(markup)
-        body = plain[0] if plain else html_text
-        folded = body.casefold()
-        if links and "http://" not in folded and "https://" not in folded:
-            body = _with_links(body, links)
-        else:
-            body = body[:MAX_BODY_CHARS]
+        body = (plain[0] if plain else html_text)[:MAX_BODY_CHARS]
+        if links:
+            present = {link.casefold() for link in safe_links(body, limit=MAX_HREFS)}
+            missing = [link for link in links if link.casefold() not in present]
+            if missing:
+                body = _with_links(body, missing)
         return RawEmail(
             email_id=email_id,
             sender=headers.get("from", ""),

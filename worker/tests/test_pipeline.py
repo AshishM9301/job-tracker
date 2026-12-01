@@ -202,6 +202,22 @@ def test_report_counts_inserts_and_updates() -> None:
     assert store.mark_calls == [("m1", "ok", None)]
 
 
+def test_resolver_found_nothing_still_marks_ok() -> None:
+    extraction = _extraction().model_copy(deep=True)
+    for job in extraction.jobs:
+        job.link = None
+
+    report, _gmail, store = _run(
+        ["m1"],
+        {"m1": raw_email("m1", body="Alert without usable posting URLs")},
+        extract_fn=lambda _body: extraction,
+    )
+
+    assert store.mark_calls == [("m1", "ok", None)]
+    assert report.jobs_inserted == 1
+    assert store.upserts[0][1].jobs[0].link is None
+
+
 def test_injected_objects_are_not_closed() -> None:
     _report, gmail, store = _run(["m1"], {"m1": raw_email("m1")})
     assert gmail.closed is False

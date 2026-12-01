@@ -75,6 +75,20 @@ def test_unusable_urls_fall_back_to_text_hash(url: str) -> None:
     assert key.startswith("text:")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:pass@example.com/view/1",
+        "https://127.0.0.1/view/1",
+        "https://bit.ly/abc123",
+    ],
+)
+def test_unsafe_urls_fall_back_to_text_hash(url: str) -> None:
+    link, key = normalize_link(url, "Engineer", "Acme Corp", "Remote")
+    assert link is None
+    assert key.startswith("text:")
+
+
 def test_text_hash_is_stable_for_case_and_whitespace_variants() -> None:
     baseline = normalize_link(None, "Engineer", "Acme Corp", "Remote")[1]
     assert normalize_link("garbage", "  engineer  ", " acme corp ", " remote ")[1] == baseline

@@ -39,6 +39,19 @@ class Extraction(BaseModel):
     jobs: list[ExtractedJob] = Field(max_length=25)
 
 
+class ResolvedLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job: int = Field(ge=0, le=24)
+    link: int | None = Field(default=None, ge=0)
+
+
+class LinkResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    links: list[ResolvedLink] = Field(max_length=25)
+
+
 def extraction_json_schema() -> dict[str, object]:
     """Schema passed as `format` to Ollama's /api/chat."""
     return Extraction.model_json_schema()

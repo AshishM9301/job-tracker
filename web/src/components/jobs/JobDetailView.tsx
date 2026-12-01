@@ -56,6 +56,10 @@ export function JobDetailView({ jobId }: { jobId: string }) {
   const job = query.data;
   if (!job) return <DetailSkeleton />;
 
+  const sourceEmailUrl = job.emailId
+    ? `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(job.emailId)}`
+    : null;
+
   return (
     <div className="space-y-5">
       <Link
@@ -113,6 +117,15 @@ export function JobDetailView({ jobId }: { jobId: string }) {
                   className="block max-w-md truncate text-blue-700 hover:underline dark:text-blue-300"
                 >
                   {job.link}
+                </a>
+              ) : sourceEmailUrl ? (
+                <a
+                  href={sourceEmailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block max-w-md truncate text-blue-700 hover:underline dark:text-blue-300"
+                >
+                  View source email
                 </a>
               ) : (
                 "—"

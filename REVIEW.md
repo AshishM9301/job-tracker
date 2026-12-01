@@ -1,70 +1,73 @@
-# Review - working-tree fix 5 (HTML links) vs ff64870
+# Review - working tree fix 6 + fix 7 vs 42da5e3
 
-Changes: `worker/src/worker/gmail_client.py`, `worker/tests/test_gmail_client.py`,
-`SPEC.md` (7.2 step 3 + decision 28 only) and `NOTES.md`; untracked `prompts/fix-5.md`
-is task input; `REVIEW.md` is the reviewer artifact. No docker/python/node/npm/pip ran,
-so the `NOTES.md` results (24/179 passed, 13 skipped, ruff) are **unverified**.
+Fix 6 adds the URL policy, resolver and UI fallback; fix 7 applies the review fixes.
+Files: new `url_safety.py`, `test_url_safety.py`; edited `gmail_client.py`, `link.py`,
+`extractor.py`, `models.py`, four tests, `JobDetailView.tsx`, `SPEC.md`, `NOTES.md`;
+untracked `prompts/fix-6.md`, `prompts/fix-7.md`. No docker/python/node/npm/pip ran, so
+the `NOTES.md` results (253 passed, 13 skipped, ruff, web 124) are **unverified**.
 
 ## BLOCKER
 
-None. The fix only changes the text handed to the extractor; `db.py`, `pipeline.py`,
-`link.py`, the schema/migrations and the task-10 drafts feature are untouched, and the
-committed autocommit fix is unchanged.
+None. The fix-7 mapping is correct: the prompt numbers the null-linked jobs `0..k-1`
+and validation/assignment use that position (`0 <= entry.job < len(missing)`,
+`used_positions`, `original = missing[entry.job]`). New tests cover linked-first,
+linked-middle, duplicate and out-of-range positions; the first two would have failed on
+the old code, so the previously reported mis-assignment is genuinely fixed.
 
 ## SHOULD FIX
 
-None.
+None. Both prior SHOULD FIX items are resolved: SPEC §7.2 step 3 and decision 28 now
+describe appending only candidates missing from the truncated body, and
+`is_safe_http_url` rejects legacy numeric IPv4 spellings via `socket.inet_aton` (string
+parsing only) plus `_NUMERIC_HOST_RE`, with tests keeping `123.com` and
+`1.2.3.4.example.com` allowed.
 
 ## NOTE
 
-1. `gmail_client.py` 68-90: `_add_link` runs for **every** non-skipped start tag, not only
-   `<a>`, so `<link>`/`<area>` `href` values (e.g. a body-level stylesheet or CDN URL) can
-   enter the `Links:` block and reach the extractor. Gate the call on `tag.casefold() == "a"`
-   (or pass the tag) to match the prompt's "anchor targets" wording.
-2. `gmail_client.py` 320-325: the fallback is suppressed by **any** `http(s)` in the chosen
-   body. An HTML-only alert whose visible text also contains a "view in browser"/unsubscribe
-   URL still loses its job anchors. This matches SPEC/prompt wording, but conflicts with the
-   prompt's stated goal; appending only links not already present would be safer.
-3. `gmail_client.py` 321-323: the `http(s)` check runs on the untruncated body, so a URL after
-   char 12 000 suppresses the block and is then cut away by line 325. Check the truncated body
-   (`body[:MAX_BODY_CHARS]`) instead.
-4. `gmail_client.py` 321: `body.casefold()` copies the whole plain part (up to Gmail's message
-   limit) before slicing; slice first. `_collect_html` (121-136) now parses every HTML part
-   (previously only the first) and `_seen_links` grows with distinct anchors — bounded only by
-   message size.
-5. `gmail_client.py` 117-118: `_strip_html` is now dead code (no caller, no test import);
-   remove it or keep it deliberately for the anchor-free path.
-6. Capping in `get_message` (325) happens before `pipeline.is_candidate` (71), which keyword-
-   matches the body: a keyword past char 12 000 in a long plain body no longer qualifies the
-   email, while the added `Links:` URLs can now qualify one. Filtering behaviour changes for
-   edge cases; sender allowlists normally cover this.
-7. Tests are real (actual parser, real `normalize_link`, fake transport) and cover the Naukri
-   path and caps. Missing: `href` inside `<script>/<style>/<head>` is ignored; non-`<a>` `href`
-   is ignored; HTML text already containing a URL; exact 2 000-char URL boundary; uppercase
-   scheme in the plain body.
-8. Privacy/secrets: no new logging or error text carries a URL/body; test URLs are synthetic.
-   Real job URLs reach Ollama and `jobs.link` by design (normalized by the unchanged
-   `link.py`, which drops known tracking params for all hosts). No `.env`/`secrets/` access.
-9. Docs: only SPEC 7.2 step 3 and decision 28 changed, as allowed; the claims in `NOTES.md`
-   are unverified here, though test 1's before-fix assertion is consistent with the old code.
-10. Scope: `gmail_client.py`, `test_gmail_client.py`, `SPEC.md` (allowed sections),
-    `NOTES.md`; `prompts/fix-5.md` is untracked task input; no other file changed.
+1. `url_safety.py` 56-80: policy gaps outside fix-7 scope remain — `google.com/url` is
+   matched only for the exact path `/url` (`/url/`, subdomains pass), shorteners match
+   exact hosts only (`sub.bit.ly` passes), and IPv6 zone-id hosts (`[fe80::1%25eth0]`)
+   pass. Consider suffix checks and rejecting `%` zone IDs later.
+2. `gmail_client.py` 325-335: "already present" uses `safe_links(body, limit=200)` (which
+   strips trailing punctuation and stops at 200) while `_add_link` does neither, so an
+   href like `.../a)` or a later URL can be appended twice. Share one normalization
+   helper.
+3. `extractor.py` 222, 243-245: candidates are every safe URL in the body, including
+   unsubscribe/tracking links, and are capped at `safe_links`' default 60, so the model
+   can map a semantically wrong candidate and anchors beyond the 60th never resolve.
+   The residual risk is documented in NOTES; a candidate allowlist or `limit=MAX_HREFS`
+   would narrow it.
+4. `extractor.py` 243-245: `except Exception` also swallows `OllamaUnavailableError`
+   (4xx/config) per email. Matches the brief (never fail the email), but a persistent
+   resolver problem appears only as a per-email warning; consider logging once per batch.
+5. `models.py` 42-54: `ResolvedLink.job le=24` and `LinkResolution.links max_length=25`
+   duplicate `Extraction.jobs`' 25-job bound; drift risk if that changes. `link` still
+   relies on the manual range check.
+6. Tests: `test_pipeline.py` 205-219 stubs `extract_fn`, so the pipeline case still does
+   not exercise the real resolver; the sample round-trip test now makes a resolver call
+   whose invalid response is swallowed without asserting the count; the web "View source
+   email" fallback has no test. The new mapping tests themselves are real (actual parser/
+   models over `MockTransport`).
+7. Scope: every created/edited app file is on the fix-6/7 allow-lists; `SPEC.md` edits stay
+   in §5.1/§6/§7.2/§10/§12; `prompts/fix-6.md` and `prompts/fix-7.md` are untracked task
+   inputs and `REVIEW.md` is the reviewer artifact — none should be committed with the app
+   change unless intended.
+8. Privacy/secrets verified: the resolver message carries only null-job title/company/
+   location and vetted candidates (tests assert the body is absent), failures log only the
+   class name, `url_safety` performs no network/DNS work, no dependency or `.env`/
+   `secrets` change, and the UI link uses the fixed Gmail host, `encodeURIComponent`,
+   `target="_blank"` and `rel="noopener noreferrer"`.
 
 ## Verified by inspection
 
-- **Link capture:** only stripped `http://`/`https://` values with a non-empty host pass;
-  `mailto:`, `javascript:`, fragments and relative URLs are rejected; exact dedupe, 200-link
-  and 2 000-char caps hold; parsing errors still yield an empty body as before.
-- **Cap math:** `_with_links` reserves `header + links` inside 12 000 and slices only the prose,
-  so the final body is `<= 12 000` and the block is intact; anchor-free HTML output is byte-
-  identical (`Hello & welcome`), and `text/plain` still wins when present.
-- **Spec invariants:** no change to transient-no-ledger, invalid-LLM `failed`+`attempts`,
-  fixed lookback, fill-empty-only upserts, link-conflict fallback or per-source dedupe keys.
-- **Idempotency:** already-`ok` emails remain skipped; the 11 stale Naukri rows stay
-  `link NULL` (documented owner decision), and no row is written by this change.
-- **Failure isolation:** per-email error handling is untouched; a bad HTML part cannot stop a
-  batch.
-- **SQL:** none added or changed, so parameterization is unaffected.
+- Resolver: position mapping correct, index-only, never overwrites a non-null link,
+  rejects out-of-range/duplicate positions and reused/invalid candidates, one extra call,
+  any failure leaves the extraction unchanged, owned client still closed in `finally`.
+- URL guard runs before storage (`link.py`) and before appending (`_add_link`); unsafe
+  links become `text:` keys or are dropped; 200/2 000 caps and plain-preferred order hold.
+- SQL, ledger, retries, lookback, filter, upsert fill-empty rules and dedupe keys are
+  untouched; this change writes no row itself, so idempotency and failure isolation are
+  unchanged.
 
 **Verdict: SAFE TO COMMIT.**
 

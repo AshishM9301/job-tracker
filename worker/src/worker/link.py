@@ -10,6 +10,8 @@ import re
 from hashlib import sha256
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
+from worker.url_safety import is_safe_http_url
+
 _TRACKING_NAMES = frozenset({"ref", "refid", "trk", "trackingid", "sessionid", "src", "campaign"})
 _LINKEDIN_VIEW_RE = re.compile(r"/jobs/view/(\d+)\b", re.IGNORECASE)
 _NAUKRI_PATH_RE = re.compile(r"job-listings-.*?-(\d+)$", re.IGNORECASE)
@@ -66,7 +68,7 @@ def normalize_link(
     trimmed, casefolded company, title and location in that order.
     """
     parts = _split(link) if link else None
-    if parts is None:
+    if parts is None or not is_safe_http_url(link):
         return None, _text_key(title, company, location)
 
     host = parts.hostname or ""

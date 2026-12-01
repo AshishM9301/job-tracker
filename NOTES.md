@@ -2,8 +2,10 @@
 
 ## Current status
 
-**Tasks 1–9 complete. Fix 4 (worker commits) and fix 5 (HTML links preserved) applied.**
-The stack builds and runs: `db` is healthy, `migrate` applies
+**Tasks 1–9 complete. Fix 4 (worker commits), fix 5 (HTML links preserved) and fix 6
+(verified links + resolver + source-email fallback) applied; fix 7 applied to the
+still-uncommitted fix-6 tree.** The stack builds and runs:
+`db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page, and `/emails` with the optional
 manual-sync panel. `jobs.list`, `jobs.stats`, `jobs.exportCsv`, `jobs.byId`,
@@ -18,6 +20,11 @@ Postgres connection with `autocommit=True`, so `transaction()` issues a real
 `BEGIN`/`COMMIT` and every synced email persists in one explicit transaction that the
 web app can see. Fix 5 keeps `http(s)` `<a href>` targets from HTML mail in the body
 handed to the extractor, so HTML-only alerts (notably Naukri) can produce real links.
+Fix 6 adds a deterministic URL policy, an index-only local-Ollama resolver for links
+the extractor missed, and a "View source email" fallback on the job detail page when a
+job has no link. Fix 7 corrects the resolver's position-to-index mapping, rejects legacy
+numeric hosts and removes the remaining SPEC drift. The whole fix-6 + fix-7 tree is
+still uncommitted and blocked until the owner commits and re-reviews it.
 
 Task 10 (opt-in Gmail drafts) is **implemented and verified offline**: separate
 compose scope/token, server-built preview, one draft per job stored in `jobs.draft_id`,
@@ -31,6 +38,88 @@ After that, run `python scripts/gmail_compose_auth.py`, opt in with
 `docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
 draft on a job detail page, and verify it appears exactly once in Gmail before sending
 manually. No automated send exists or is planned.
+
+---
+
+## Session notes — fix 6 (verified links + resolver + source-email fallback)
+
+**Owner's requests.** (1) Do not store arbitrary links from mail without a
+deterministic safety check — a local 7B model cannot certify a URL, so the safety
+decision is rule-based and never fetches the link; (2) if the extractor still misses a
+link present in the email, ask the local Ollama model to pick one, but only from a
+vetted candidate list and never by inventing a URL; (3) when a job has no link, show
+the source email instead.
+
+**Accepted non-goals.** No URL fetching, crawling, DNS lookup, HEAD/GET, VirusTotal or
+reputation service; the worker never contacts a URL found in an email. "Safety" is a
+string-only allow/deny decision plus the UI rules. No new dependency, no schema or
+migration, no DB read/write, no retry/lookback/filter/queue change, no change to the
+main extraction prompt rules, no task-10 change and no `REVIEW.md` edit.
+
+**URL policy (`worker/src/worker/url_safety.py`).** `is_safe_http_url` rejects
+non-`http(s)` schemes, missing hosts, userinfo, URLs over 2 000 chars, IP-literal hosts
+(IPv4/IPv6), `localhost`/`.localhost`/`.local`/`.internal`, the listed shorteners
+(`bit.ly`, `t.co`, `tinyurl.com`, `goo.gl`, `ow.ly`, `buff.ly`, `is.gd`, `shorturl.at`,
+`tiny.cc`, `rb.gy`, `cutt.ly`, `rebrand.ly`, `lnk.to`, `l.facebook.com`,
+`l.instagram.com`) and `google.com`/`www.google.com` path `/url`. Non-default ports and
+`.test`/`.example` hosts stay allowed; IDN/punycode is not decoded. `safe_links`
+extracts `https?://` substrings, strips trailing `).,;:!?]}'"`, filters by this
+policy, dedupes exactly and returns at most 60 by default. `link.py` now treats an
+unsafe URL exactly like an unusable one (`(None, text:<hash>)`); `gmail_client.py`
+applies the same guard before adding an anchor target.
+
+**Resolver contract.** After a valid extraction (first try or repaired), one extra
+call to the same local Ollama model runs only when a job has a null link and a vetted,
+unused candidate exists. It receives only numbered null-linked jobs (title/company/
+location, length-capped) and numbered candidate URLs — never the email body. Its
+schema is `LinkResolution` (`{links:[{job:<int>,link:<int|null>}]}`), the prompt says to
+choose only from the list and never invent a URL, and validation ignores unknown or
+duplicate job indices, out-of-range or reused candidate indices and `null` entries.
+Invalid JSON, pydantic errors and transport errors leave links null, log only the
+exception class name, and never fail or retry the email.
+
+**REVIEW notes 1–3 fixed.** An `href` is captured only for `<a>` tags (not `<link>` or
+`<area>`); the `Links:` block now appends only the candidate URLs missing from the
+chosen body instead of being suppressed by any unrelated `http(s)`; and "already
+present" is decided against the **truncated** body (`body[:12_000]`) before appending.
+The existing plain-body-with-URL test was updated to the new intended behaviour.
+
+**UI fallback.** `JobDetailView.tsx` keeps an existing `job.link` anchor unchanged;
+otherwise, when `job.emailId` exists, the Posting line renders "View source email"
+linking to `https://mail.google.com/mail/u/0/#all/<encodeURIComponent(job.emailId)>`
+with `target="_blank"` and `rel="noopener noreferrer"`. With neither value it still
+shows "—". No list/board view, contract or schema change.
+
+**Files created.** `worker/src/worker/url_safety.py`, `worker/tests/test_url_safety.py`.
+**Files edited.** `worker/src/worker/{gmail_client,link,extractor,models}.py`,
+`worker/tests/{test_gmail_client,test_link,test_extractor,test_pipeline}.py`,
+`web/src/components/jobs/JobDetailView.tsx`, `SPEC.md` (§5.1, §6.4, §7.2 step 5, §10,
+decision 29 only), `NOTES.md`. Unchanged: the schema and migrations, DB code, pipeline
+behaviour, retry/lookback/filter/queue, the main extraction prompt (rule 5), the
+task-10 drafts feature, and the web contracts (`JobDetail.emailId` already existed).
+
+**Commands and results.**
+
+- `docker build -t job-tracker-worker ./worker` → image built.
+- `docker run --rm job-tracker-worker pytest` → `237 passed, 13 skipped`.
+- `docker run --rm job-tracker-worker ruff check --no-cache .` → `All checks passed!`
+- `docker run --rm job-tracker-worker ruff format --check --no-cache .` →
+  `37 files already formatted`.
+- `docker build --target builder -t job-tracker-web-builder ./web` → image built.
+- `docker run --rm job-tracker-web-builder npm test` → `124 passed` in `17 files`.
+- `docker run --rm job-tracker-web-builder npm run typecheck` → pass (`tsc --noEmit`).
+- `docker run --rm job-tracker-web-builder npm run lint` → pass (`✔ No ESLint warnings or errors`).
+- `docker run --rm job-tracker-web-builder npm run build` → pass.
+
+No `.env` or `secrets/` value was read or printed, no live Gmail/Ollama call ran, no
+worker/queue-worker service or batch was started, no URL was fetched or resolved, no DB
+row was read or written, and nothing was committed or staged. The 11 existing Naukri
+rows stay link-less; they now show the source-email fallback in the UI.
+
+**Residual risks.** The resolver can still map a vetted candidate to the wrong job —
+it can only choose from the email's own links. IDN/punycode hosts are not decoded. A
+malicious email can still point to a real malicious site: the UI link must be treated
+as "a link from the email", not "verified safe".
 
 ---
 
@@ -1794,3 +1883,65 @@ clean for all three changed Python files. No hold-out fixture or expected file w
   no-op. No `DELETE` in the pipeline.
 - **Commits:** one task per commit/PR, message `task N: <summary>`; update the checkbox
   here in the same commit.
+
+---
+
+## Session notes — fix 7 (resolver index mapping)
+
+**BLOCKER (fix-6 review, verdict FIX FIRST).** `_maybe_resolve_links` numbered the
+null-linked jobs in the prompt as positions `0..k-1` (`enumerate(missing)`) but treated
+the model's `job` value as an **original** job index (`entry.job not in missing`,
+`resolved.jobs[entry.job]`). With `missing = [1, 2]` (job 0 already linked) the prompt
+offers positions `0` and `1`; `0` was discarded and `1` was written to `jobs[1]`, the
+first null job, instead of `jobs[2]`. Every non-contiguous subset silently dropped or
+mis-assigned links. The fix keeps prompt positions and maps them back with
+`original = missing[entry.job]`; duplicate detection now uses `used_positions`.
+
+**Before/after proof.** The new `test_resolver_maps_positions_for_non_contiguous_null_jobs`
+failed on the unfixed code with
+`AssertionError: assert ['https://job...iew/22', None] == ['https://job...test/view/22']`
+(`At index 1 diff: ...view/22 != ...view/11`) — the first null job received the second
+candidate and the second null job stayed null. After the fix the targeted files pass
+(`113 passed`) and the case asserts `jobs[0]` unchanged, `jobs[1] == candidate A`,
+`jobs[2] == candidate B`.
+
+**SHOULD FIX 1 (SPEC drift).** §7.2 step 3 no longer claims the `Links:` block is added
+only when the body has no URL; it now says only candidates missing from the truncated
+body are appended, so unrelated URLs do not suppress it. §12 decision 28 was revised to
+the same rule. §6.4 gained the explicit sentence: "The resolver numbers only the
+null-linked jobs, `0..k-1` in `jobs` order; the worker maps that position back to the
+original job index, so contiguous and non-contiguous subsets behave identically."
+
+**SHOULD FIX 2 (legacy numeric hosts).** `url_safety.is_safe_http_url` still rejects
+dotted-quad/IPv6 via `ipaddress`, and now also rejects legacy numeric IPv4 spellings
+(`2130706433`, `127.1`, `0x7f000001`, `0177.0.0.1`, `0x7f.0.0.1`) via
+`socket.inet_aton` (string parsing only, no network/DNS) plus a numeric/hex host
+regex. `https://123.com` and `https://1.2.3.4.example.com/jobs` remain allowed.
+
+**Files edited.** `worker/src/worker/extractor.py`, `worker/src/worker/url_safety.py`,
+`worker/tests/test_extractor.py`, `worker/tests/test_url_safety.py`, `SPEC.md` (only
+§6.4, §7.2 step 3 and decision 28), `NOTES.md`. Unchanged: the rest of the fix-6 tree
+(`gmail_client.py`, `link.py`, `models.py`, `test_gmail_client.py`, `test_link.py`,
+`test_pipeline.py`, `JobDetailView.tsx`), the web app and its contracts, the schema and
+migrations, dependencies, DB code, the pipeline, and the task-10 drafts feature.
+`REVIEW.md` was read only and not edited. The remaining REVIEW NOTEs were left out of
+scope.
+
+**Commands and results.**
+
+- `docker build -t job-tracker-worker ./worker` → image built.
+- Before fix: `docker run --rm job-tracker-worker pytest tests/test_extractor.py -q -k non_contiguous_null_jobs`
+  → `1 failed, 55 deselected` (assertion above).
+- After fix: `docker run --rm job-tracker-worker pytest tests/test_extractor.py tests/test_url_safety.py -q`
+  → `113 passed`.
+- `docker run --rm job-tracker-worker pytest` → `253 passed, 13 skipped`.
+- `docker run --rm job-tracker-worker ruff check --no-cache .` → `All checks passed!`
+- `docker run --rm job-tracker-worker ruff format --check --no-cache .` →
+  `37 files already formatted`.
+- Web tests: not run — no web file changed in this session.
+
+No `.env` or `secrets/` value was read or printed, no live Gmail/Ollama call ran, no
+URL was fetched or resolved, no DB row was read or written, and nothing was committed or
+staged. The fix-6 tree remains uncommitted and the task stays **blocked until the owner
+commits and re-reviews** (or the next review clears it). Task 10 stays unchecked and
+owner-gated.
