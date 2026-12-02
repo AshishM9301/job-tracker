@@ -1,6 +1,8 @@
 import Link from "next/link";
 
+import { formatDateTimeUtc } from "@/lib/format";
 import type { JobListDir, JobListSort } from "@/lib/job-list-params";
+import { sourceEmailUrl } from "@/lib/source-email";
 import type { JobSummary } from "@/server/trpc/contracts";
 
 import { JobStatusBadge } from "./JobStatusBadge";
@@ -46,6 +48,21 @@ function SortableHeader({ label, column, sort, dir, onSort }: SortableHeaderProp
   );
 }
 
+function SourceEmailCell({ emailId }: { emailId: string | null }) {
+  const url = sourceEmailUrl(emailId);
+  if (!url) return <span className="text-neutral-400">—</span>;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-blue-700 hover:underline dark:text-blue-300"
+    >
+      Open
+    </a>
+  );
+}
+
 interface JobsTableProps {
   jobs: JobSummary[];
   sort: JobListSort;
@@ -65,6 +82,8 @@ export function JobsTable({ jobs, sort, dir, onSort }: JobsTableProps) {
             <th scope="col" className={headClass}>Source</th>
             <SortableHeader label="Status" column="status" sort={sort} dir={dir} onSort={onSort} />
             <th scope="col" className={headClass}>Link</th>
+            <th scope="col" className={headClass}>Source email</th>
+            <th scope="col" className={headClass}>Received</th>
             <SortableHeader label="Added" column="created_at" sort={sort} dir={dir} onSort={onSort} />
           </tr>
         </thead>
@@ -93,6 +112,16 @@ export function JobsTable({ jobs, sort, dir, onSort }: JobsTableProps) {
                   >
                     {job.link}
                   </a>
+                ) : (
+                  <span className="text-neutral-400">—</span>
+                )}
+              </td>
+              <td className={cellClass}>
+                <SourceEmailCell emailId={job.emailId} />
+              </td>
+              <td className={cellClass}>
+                {job.emailReceivedAt ? (
+                  formatDateTimeUtc(job.emailReceivedAt)
                 ) : (
                   <span className="text-neutral-400">—</span>
                 )}

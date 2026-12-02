@@ -47,6 +47,9 @@ export const jobSummarySchema = z.object({
   postedDate: z.string().nullable(),
   appliedAt: z.string().nullable(),
   createdAt: z.string(),
+  emailId: z.string().nullable(),
+  emailReceivedAt: z.string().nullable(),
+  updatedAt: z.string(),
 });
 export type JobSummary = z.infer<typeof jobSummarySchema>;
 
@@ -60,10 +63,8 @@ export type StatusHistoryEntry = z.infer<typeof statusHistoryEntrySchema>;
 
 export const jobDetailSchema = jobSummarySchema.extend({
   applyEmail: z.string().nullable(),
-  emailId: z.string().nullable(),
   draftId: z.string().nullable(),
   notes: z.string().nullable(),
-  updatedAt: z.string(),
   history: z.array(statusHistoryEntrySchema),
 });
 export type JobDetail = z.infer<typeof jobDetailSchema>;

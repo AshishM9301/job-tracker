@@ -3,6 +3,7 @@
 import Link from "next/link";
 
 import { formatDateOnly, formatDateTimeUtc } from "@/lib/format";
+import { sourceEmailUrl } from "@/lib/source-email";
 import { trpc } from "@/lib/trpc";
 import { trpcErrorCode } from "@/lib/trpc-error";
 
@@ -56,9 +57,7 @@ export function JobDetailView({ jobId }: { jobId: string }) {
   const job = query.data;
   if (!job) return <DetailSkeleton />;
 
-  const sourceEmailUrl = job.emailId
-    ? `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(job.emailId)}`
-    : null;
+  const sourceUrl = sourceEmailUrl(job.emailId);
 
   return (
     <div className="space-y-5">
@@ -90,6 +89,18 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             </dd>
           </div>
           <div>
+            <dt className="text-neutral-500 dark:text-neutral-400">Email received</dt>
+            <dd>
+              {job.emailReceivedAt ? (
+                <time dateTime={job.emailReceivedAt}>
+                  {formatDateTimeUtc(job.emailReceivedAt)}
+                </time>
+              ) : (
+                "—"
+              )}
+            </dd>
+          </div>
+          <div>
             <dt className="text-neutral-500 dark:text-neutral-400">Applied</dt>
             <dd>
               {job.appliedAt ? (
@@ -97,6 +108,12 @@ export function JobDetailView({ jobId }: { jobId: string }) {
               ) : (
                 "—"
               )}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-neutral-500 dark:text-neutral-400">Updated</dt>
+            <dd>
+              <time dateTime={job.updatedAt}>{formatDateTimeUtc(job.updatedAt)}</time>
             </dd>
           </div>
           {job.postedDate !== null && (
@@ -118,15 +135,6 @@ export function JobDetailView({ jobId }: { jobId: string }) {
                 >
                   {job.link}
                 </a>
-              ) : sourceEmailUrl ? (
-                <a
-                  href={sourceEmailUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="block max-w-md truncate text-blue-700 hover:underline dark:text-blue-300"
-                >
-                  View source email
-                </a>
               ) : (
                 "—"
               )}
@@ -140,6 +148,23 @@ export function JobDetailView({ jobId }: { jobId: string }) {
             <dt className="text-neutral-500 dark:text-neutral-400">Email id</dt>
             <dd className="max-w-md truncate font-mono text-xs" title={job.emailId ?? undefined}>
               {job.emailId ?? "—"}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-neutral-500 dark:text-neutral-400">Source email</dt>
+            <dd>
+              {sourceUrl ? (
+                <a
+                  href={sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-blue-700 hover:underline dark:text-blue-300"
+                >
+                  Open in Gmail
+                </a>
+              ) : (
+                "—"
+              )}
             </dd>
           </div>
         </dl>

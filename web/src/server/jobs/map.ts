@@ -2,7 +2,7 @@
 import type { JobRow, StatusHistoryRow } from "../db/schema";
 import type { JobDetail, JobSummary, StatusHistoryEntry } from "../trpc/contracts";
 
-export function toJobSummary(row: JobRow): JobSummary {
+export function toJobSummary(row: JobRow, emailReceivedAt: Date | null = null): JobSummary {
   return {
     id: row.id,
     title: row.title,
@@ -14,6 +14,9 @@ export function toJobSummary(row: JobRow): JobSummary {
     postedDate: row.postedDate,
     appliedAt: row.appliedAt ? row.appliedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
+    emailId: row.emailId,
+    emailReceivedAt: emailReceivedAt ? emailReceivedAt.toISOString() : null,
+    updatedAt: row.updatedAt.toISOString(),
   };
 }
 
@@ -26,14 +29,16 @@ export function toStatusHistoryEntry(row: StatusHistoryRow): StatusHistoryEntry 
   };
 }
 
-export function toJobDetail(row: JobRow, history: readonly StatusHistoryEntry[]): JobDetail {
+export function toJobDetail(
+  row: JobRow,
+  history: readonly StatusHistoryEntry[],
+  emailReceivedAt: Date | null = null,
+): JobDetail {
   return {
-    ...toJobSummary(row),
+    ...toJobSummary(row, emailReceivedAt),
     applyEmail: row.applyEmail,
-    emailId: row.emailId,
     draftId: row.draftId,
     notes: row.notes,
-    updatedAt: row.updatedAt.toISOString(),
     history: [...history],
   };
 }

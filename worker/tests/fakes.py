@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -56,17 +57,24 @@ class FakeGmailClient:
         self.list_calls: list[tuple[int, int]] = []
         self.get_calls: list[str] = []
         self.skipped: list[str] = []
+        self.skip_many_calls: list[tuple[str, ...]] = []
         self.closed = False
 
     def list_message_ids(
-        self, after_epoch: int, limit: int = 500, *, skip: Any = None
+        self,
+        after_epoch: int,
+        limit: int = 500,
+        *,
+        skip_many: Callable[[Sequence[str]], set[str]] | None = None,
     ) -> list[str]:
         self.list_calls.append((after_epoch, limit))
+        self.skip_many_calls.append(tuple(self.ids))
+        skipped: set[str] = set(skip_many(self.ids)) if skip_many is not None else set()
         result: list[str] = []
         for email_id in self.ids:
             if len(result) == limit:
                 break
-            if skip is not None and skip(email_id):
+            if email_id in skipped:
                 continue
             self.skipped.append(email_id)
             result.append(email_id)
@@ -87,7 +95,9 @@ class FakeStore:
     def __init__(self, retry_ids: list[str] | None = None) -> None:
         self.retry_ids = list(retry_ids or [])
         self.processed: dict[str, str] = {}
+        self.received: dict[str, datetime | None] = {}
         self.upserts: list[tuple[str, Any, str]] = []
+        self.status_calls: list[tuple[str, Any, str]] = []
         self.mark_calls: list[tuple[str, str, str | None]] = []
         self.transactions = 0
         self.closed = False
@@ -95,6 +105,9 @@ class FakeStore:
 
     def is_processed(self, email_id: str) -> bool:
         return email_id in self.processed
+
+    def processed_ids(self, email_ids: Sequence[str]) -> set[str]:
+        return {email_id for email_id in email_ids if email_id in self.processed}
 
     def list_retryable_failed_ids(self, max_attempts: int) -> list[str]:
         return list(self.retry_ids)
@@ -110,8 +123,22 @@ class FakeStore:
             return list(self.results)
         return [UpsertResult(job_id=uuid4().hex, inserted=True) for _ in extraction.jobs]
 
-    def mark_processed(self, email_id: str, status: str, error: str | None = None) -> None:
+    def apply_email_status(self, email_id: str, extraction: Any, source: str) -> list[UpsertResult]:
+        self.status_calls.append((email_id, extraction, source))
+        if self.results is not None:
+            return list(self.results)
+        return [UpsertResult(job_id=uuid4().hex, inserted=True) for _ in extraction.jobs]
+
+    def mark_processed(
+        self,
+        email_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        received_at: datetime | None = None,
+    ) -> None:
         self.mark_calls.append((email_id, status, error))
+        self.received[email_id] = received_at
         self.processed[email_id] = status
 
     def close(self) -> None:
@@ -123,6 +150,7 @@ def raw_email(
     sender: str = "Alerts <alerts@linkedin.com>",
     subject: str = "3 new jobs for you",
     body: str = "Engineer at Acme Corp",
+    received_at: datetime | None = None,
 ) -> RawEmail:
     return RawEmail(
         email_id=email_id,
@@ -130,4 +158,5 @@ def raw_email(
         subject=subject,
         date_header="Thu, 26 Nov 2026 10:00:00 +0000",
         body=body,
+        received_at=received_at,
     )

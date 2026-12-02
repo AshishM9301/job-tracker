@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import type { z } from "zod";
 
 import { getDb } from "../db/client";
-import { jobs, statusHistory } from "../db/schema";
+import { jobs, processedEmails, statusHistory } from "../db/schema";
 import type {
   jobUpdateInputSchema,
   jobUpdateStatusInputSchema,
@@ -39,8 +39,17 @@ export async function updateJob(input: UpdateInput): Promise<JobSummary> {
       .for("update");
     if (!current) throw notFound();
 
+    const [ledger] = current.emailId
+      ? await tx
+          .select({ receivedAt: processedEmails.receivedAt })
+          .from(processedEmails)
+          .where(eq(processedEmails.emailId, current.emailId))
+          .limit(1)
+      : [];
+    const emailReceivedAt = ledger?.receivedAt ?? null;
+
     const patch = buildJobPatch(input, current);
-    if (Object.keys(patch).length === 0) return toJobSummary(current);
+    if (Object.keys(patch).length === 0) return toJobSummary(current, emailReceivedAt);
 
     try {
       const [updated] = await tx
@@ -49,7 +58,7 @@ export async function updateJob(input: UpdateInput): Promise<JobSummary> {
         .where(eq(jobs.id, input.id))
         .returning();
       if (!updated) throw notFound();
-      return toJobSummary(updated);
+      return toJobSummary(updated, emailReceivedAt);
     } catch (error) {
       if (isUniqueViolation(error, "jobs_link_unique")) {
         throw new TRPCError({ code: "CONFLICT", message: "Another job already uses this link." });
@@ -71,8 +80,17 @@ export async function updateJobStatus(input: UpdateStatusInput): Promise<UpdateS
       .for("update");
     if (!current) throw notFound();
 
+    const [ledger] = current.emailId
+      ? await tx
+          .select({ receivedAt: processedEmails.receivedAt })
+          .from(processedEmails)
+          .where(eq(processedEmails.emailId, current.emailId))
+          .limit(1)
+      : [];
+    const emailReceivedAt = ledger?.receivedAt ?? null;
+
     if (current.status === input.status) {
-      return { job: toJobSummary(current), history: null };
+      return { job: toJobSummary(current, emailReceivedAt), history: null };
     }
 
     const now = new Date();
@@ -92,6 +110,6 @@ export async function updateJobStatus(input: UpdateStatusInput): Promise<UpdateS
       .returning();
     if (!historyRow) throw new Error("Status history insert returned no row.");
 
-    return { job: toJobSummary(updated), history: toStatusHistoryEntry(historyRow) };
+    return { job: toJobSummary(updated, emailReceivedAt), history: toStatusHistoryEntry(historyRow) };
   });
 }

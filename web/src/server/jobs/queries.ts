@@ -3,11 +3,11 @@
  * `next build` never opens a database connection.
  */
 import { TRPCError } from "@trpc/server";
-import { and, desc, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 
 import { getDb } from "../db/client";
-import { jobs } from "../db/schema";
+import { jobs, processedEmails } from "../db/schema";
 import {
   jobListInputSchema,
   type JobFilters,
@@ -49,9 +49,13 @@ export async function listJobs(input: JobListInput): Promise<JobListOutput> {
       postedDate: jobs.postedDate,
       appliedAt: jobs.appliedAt,
       createdAt: jobs.createdAt,
+      emailId: jobs.emailId,
+      receivedAt: processedEmails.receivedAt,
+      updatedAt: jobs.updatedAt,
       cursorValue: cursorExpression(input.sort),
     })
     .from(jobs)
+    .leftJoin(processedEmails, eq(jobs.emailId, processedEmails.emailId))
     .where(and(buildJobsWhere(input), predicate))
     .orderBy(...orderByFor(input.sort, input.dir))
     .limit(input.limit + 1);
@@ -69,6 +73,9 @@ export async function listJobs(input: JobListInput): Promise<JobListOutput> {
     postedDate: row.postedDate,
     appliedAt: row.appliedAt ? row.appliedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
+    emailId: row.emailId,
+    emailReceivedAt: row.receivedAt ? row.receivedAt.toISOString() : null,
+    updatedAt: row.updatedAt.toISOString(),
   }));
 
   const last = page.at(-1);

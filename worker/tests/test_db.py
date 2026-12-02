@@ -71,6 +71,7 @@ def _extraction(prefix: str, *, link: str | None = None, jobs: int = 1) -> Extra
         {
             "is_job_related": True,
             "email_type": "job_alert",
+            "status_signal": None,
             "jobs": [
                 {
                     "title": f"Engineer {index}",
@@ -368,3 +369,205 @@ def test_run_batch_persists_jobs_visible_to_second_connection(db: tuple[JobStore
     assert len(jobs) == 1
     assert ledger is not None and ledger["status"] == "ok"
     assert history is not None and history["n"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Task 11: received_at, batched ledger ids, automatic status (opt-in)
+# --------------------------------------------------------------------------- #
+
+
+def _confirmation(
+    *, signal: str, email_type: str = "application_update", title: str = "Data Analyst"
+) -> Extraction:
+    return Extraction.model_validate(
+        {
+            "is_job_related": True,
+            "email_type": email_type,
+            "status_signal": signal,
+            "jobs": [
+                {
+                    "title": title,
+                    "company": "Wafer Technologies",
+                    "location": None,
+                    "link": None,
+                    "apply_email": None,
+                }
+            ],
+        }
+    )
+
+
+def _seed_job(
+    store: JobStore,
+    *,
+    email_id: str,
+    dedupe_key: str,
+    title: str = "Data Analyst",
+    company: str = "Wafer Technologies Pvt Ltd",
+    location: str | None = None,
+    status: str = "new",
+) -> str:
+    with store.conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (title, company, location, dedupe_key, email_id, status) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (title, company, location, dedupe_key, email_id, status),
+        )
+        row = cur.fetchone()
+    assert row is not None
+    return str(row["id"])
+
+
+def _job_row(store: JobStore, job_id: str) -> dict[str, Any]:
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT * FROM jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row is not None
+    return row
+
+
+def test_mark_processed_stores_received_at_and_keeps_first(db: tuple[JobStore, str]) -> None:
+    store, prefix = db
+    first = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    later = first + timedelta(hours=2)
+    for suffix, status in (("ok", "ok"), ("failed", "failed")):
+        email_id = prefix + "received-" + suffix
+        error = "InvalidExtractionError: x" if status == "failed" else None
+        store.mark_processed(email_id, status, error, received_at=first)
+        store.mark_processed(email_id, status, error, received_at=later)
+        with store.conn.cursor() as cur:
+            cur.execute("SELECT received_at FROM processed_emails WHERE email_id = %s", (email_id,))
+            row = cur.fetchone()
+        assert row is not None and row["received_at"] == first
+
+
+def test_processed_ids_returns_one_batched_set(db: tuple[JobStore, str]) -> None:
+    store, prefix = db
+    known = [prefix + "ids-a", prefix + "ids-b"]
+    for email_id in known:
+        store.mark_processed(email_id, "ok")
+    assert store.processed_ids([*known, prefix + "missing", known[0]]) == set(known)
+    assert store.processed_ids([]) == set()
+
+
+def test_wafer_confirmation_advances_existing_job_without_duplicate(
+    db: tuple[JobStore, str],
+) -> None:
+    store, prefix = db
+    email_id = prefix + "wafer"
+    job_id = _seed_job(
+        store,
+        email_id=email_id,
+        dedupe_key=prefix + "-wafer-key",
+        location="Hyderabad",
+    )
+    results = store.apply_email_status(email_id, _confirmation(signal="applied"), "linkedin")
+    store.conn.commit()
+    assert len(results) == 1 and results[0].job_id == job_id and results[0].inserted is False
+    row = _job_row(store, job_id)
+    assert row["status"] == "applied" and row["applied_at"] is not None
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT note FROM status_history WHERE job_id = %s", (job_id,))
+        notes = [str(history["note"]) for history in cur.fetchall()]
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE lower(title) = lower('Data Analyst')",
+        )
+        count = cur.fetchone()
+    assert any(note.startswith("auto: application_update") for note in notes)
+    assert count is not None and count["n"] == 1
+
+
+def test_status_confirmation_with_no_match_inserts_applied_job(
+    db: tuple[JobStore, str],
+) -> None:
+    store, prefix = db
+    email_id = prefix + "new-applied"
+    results = store.apply_email_status(email_id, _confirmation(signal="applied"), "linkedin")
+    store.conn.commit()
+    assert len(results) == 1 and results[0].inserted is True
+    row = _job_row(store, results[0].job_id)
+    assert row["status"] == "applied" and row["applied_at"] is not None
+    assert row["email_id"] == email_id and row["source"] == "linkedin"
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT note FROM status_history WHERE job_id = %s", (results[0].job_id,))
+        history = cur.fetchone()
+    assert history is not None and str(history["note"]).startswith("auto: application_update")
+
+
+def test_status_transitions_are_forward_only_and_ambiguity_is_ignored(
+    db: tuple[JobStore, str],
+) -> None:
+    store, prefix = db
+    # interview -> applied is a no-op.
+    interview_id = _seed_job(
+        store,
+        email_id=prefix + "interview",
+        dedupe_key=prefix + "-interview-key",
+        status="interview",
+    )
+    assert (
+        store.apply_email_status(prefix + "interview", _confirmation(signal="applied"), "linkedin")
+        == []
+    )
+    assert _job_row(store, interview_id)["status"] == "interview"
+
+    # applied -> rejected works.
+    applied_id = _seed_job(
+        store,
+        email_id=prefix + "applied",
+        dedupe_key=prefix + "-applied-key",
+        status="applied",
+    )
+    rejection = _confirmation(signal="rejected", email_type="rejection")
+    results = store.apply_email_status(prefix + "applied", rejection, "linkedin")
+    store.conn.commit()
+    assert len(results) == 1 and results[0].job_id == applied_id
+    assert _job_row(store, applied_id)["status"] == "rejected"
+
+    # Two exact company/title matches are ambiguous: nothing changes.
+    for suffix in ("a", "b"):
+        _seed_job(
+            store,
+            email_id=prefix + "ambiguous-" + suffix,
+            dedupe_key=prefix + "-ambiguous-" + suffix,
+        )
+    assert (
+        store.apply_email_status(prefix + "ambiguous", _confirmation(signal="applied"), "linkedin")
+        == []
+    )
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT status FROM jobs WHERE email_id LIKE %s", (prefix + "ambiguous-%",))
+        statuses = [row["status"] for row in cur.fetchall()]
+    assert statuses == ["new", "new"]
+
+
+def test_upsert_touches_updated_at_only_when_it_fills_a_value(
+    db: tuple[JobStore, str],
+) -> None:
+    store, prefix = db
+    old = datetime(2020, 1, 1, tzinfo=UTC)
+
+    # Nothing to fill: every column is already populated, so updated_at stays.
+    no_fill = _extraction(prefix, link=f"https://jobs.example.com/view/{prefix}no-fill")
+    job = no_fill.jobs[0]
+    link, key = normalize_link(job.link, job.title, job.company, job.location)
+    unchanged_id = _seed_job(store, email_id=prefix + "no-fill", dedupe_key=key)
+    with store.conn.cursor() as cur:
+        cur.execute(
+            "UPDATE jobs SET location = %s, apply_email = %s, link = %s, updated_at = %s "
+            "WHERE id = %s",
+            (job.location, job.apply_email, link, old, unchanged_id),
+        )
+    store.upsert_jobs(prefix + "no-fill", no_fill, "linkedin")
+    store.conn.commit()
+    assert _job_row(store, unchanged_id)["updated_at"] == old
+
+    # A real fill bumps updated_at.
+    fill = _extraction(prefix, link=f"https://jobs.example.com/view/{prefix}fill")
+    job = fill.jobs[0]
+    _link, fill_key = normalize_link(job.link, job.title, job.company, job.location)
+    filled_id = _seed_job(store, email_id=prefix + "fill", dedupe_key=fill_key)
+    store.upsert_jobs(prefix + "fill", fill, "linkedin")
+    store.conn.commit()
+    filled = _job_row(store, filled_id)
+    assert filled["location"] == job.location and filled["updated_at"] != old

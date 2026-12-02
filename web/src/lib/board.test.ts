@@ -24,6 +24,9 @@ function job(id: string, createdAt: string): JobSummary {
     postedDate: null,
     appliedAt: null,
     createdAt,
+    emailId: null,
+    emailReceivedAt: null,
+    updatedAt: createdAt,
   };
 }
 

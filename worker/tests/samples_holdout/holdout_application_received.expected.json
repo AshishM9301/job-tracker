@@ -1,6 +1,7 @@
 {
   "is_job_related": true,
   "email_type": "application_update",
+  "status_signal": "applied",
   "jobs": [
     {
       "title": "Support Engineer",

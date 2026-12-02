@@ -19,6 +19,8 @@ EmailType = Literal[
     "other",
 ]
 
+StatusSignal = Literal["applied", "screening", "interview", "offer", "rejected"]
+
 
 class ExtractedJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -35,6 +37,9 @@ class Extraction(BaseModel):
 
     is_job_related: bool
     email_type: EmailType
+    # Required and nullable: the schema must list it, and the model must emit
+    # null when the email carries no explicit status signal.
+    status_signal: StatusSignal | None
     # No default: SPEC §6.1 requires `jobs` in the generated schema.
     jobs: list[ExtractedJob] = Field(max_length=25)
 

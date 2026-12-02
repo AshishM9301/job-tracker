@@ -10,8 +10,10 @@ import base64
 import binascii
 import html
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,7 @@ class RawEmail:
     subject: str
     date_header: str
     body: str
+    received_at: datetime | None = None
 
 
 class _HTMLText(HTMLParser):
@@ -196,6 +199,30 @@ def _translate_error(exc: Exception) -> GmailError:
     return GmailTransientError(f"Gmail transport failure ({name})")
 
 
+def _received_at(payload: dict[str, Any], headers: dict[str, str]) -> datetime | None:
+    """Arrival time: Gmail's internalDate (epoch ms), else the Date header.
+
+    The raw header text is never logged or returned; only the parsed datetime
+    leaves this function. A naive Date header is treated as UTC.
+    """
+    internal = payload.get("internalDate")
+    if internal is not None:
+        try:
+            return datetime.fromtimestamp(int(internal) / 1000, tz=UTC)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    header = headers.get("date")
+    if not header:
+        return None
+    try:
+        parsed = parsedate_to_datetime(header)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
 class GmailClient:
     def __init__(
         self,
@@ -266,9 +293,14 @@ class GmailClient:
         after_epoch: int,
         limit: int = MAX_MESSAGES_PER_RUN,
         *,
-        skip: Callable[[str], bool] | None = None,
+        skip_many: Callable[[Sequence[str]], set[str]] | None = None,
     ) -> list[str]:
-        """Newest-first ids in ``after:<epoch>``, counting only unskipped ids."""
+        """Newest-first ids in ``after:<epoch>``, filtering one page at a time.
+
+        Each page is handed to ``skip_many`` once, so the ledger is queried with
+        a single ``ANY`` round trip per page instead of one call per message.
+        The limit counts only unprocessed ids, as before.
+        """
         if limit <= 0:
             return []
         ids: list[str] = []
@@ -291,12 +323,18 @@ class GmailClient:
                 )
 
             payload = self._call(request)
+            page_ids: list[str] = []
             for item in payload.get("messages") or []:
                 email_id = item.get("id") if isinstance(item, dict) else None
                 if not email_id or email_id in seen:
                     continue
                 seen.add(email_id)
-                if skip is not None and skip(email_id):
+                page_ids.append(email_id)
+            skipped: set[str] = set()
+            if page_ids and skip_many is not None:
+                skipped = set(skip_many(tuple(page_ids)))
+            for email_id in page_ids:
+                if email_id in skipped:
                     continue
                 ids.append(email_id)
                 if len(ids) == limit:
@@ -337,6 +375,7 @@ class GmailClient:
             subject=headers.get("subject", ""),
             date_header=headers.get("date", ""),
             body=body,
+            received_at=_received_at(payload, headers),
         )
 
     def close(self) -> None:

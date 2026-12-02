@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -67,14 +69,36 @@ def test_two_page_pagination_is_newest_first(tmp_path: Path) -> None:
     assert all(call["maxResults"] == 100 for call in service.list_calls)
 
 
-def test_skip_callback_counts_only_unskipped_ids(tmp_path: Path) -> None:
+def test_skip_many_counts_only_unskipped_ids(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def skip_many(ids: Sequence[str]) -> set[str]:
+        calls.append(tuple(ids))
+        return {email_id for email_id in ids if email_id in {"m1", "m3"}}
+
     service = FakeGmailService(
         [{"messages": [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}, {"id": "m4"}]}]
     )
-    result = _client(service, tmp_path).list_message_ids(
-        10, limit=2, skip=lambda email_id: email_id in {"m1", "m3"}
-    )
+    result = _client(service, tmp_path).list_message_ids(10, limit=2, skip_many=skip_many)
     assert result == ["m2", "m4"]
+    assert calls == [("m1", "m2", "m3", "m4")]
+
+
+def test_skip_many_is_called_once_per_page(tmp_path: Path) -> None:
+    pages = [
+        {"messages": [{"id": "m1"}, {"id": "m2"}], "nextPageToken": "page-2"},
+        {"messages": [{"id": "m3"}, {"id": "m4"}]},
+    ]
+    calls: list[tuple[str, ...]] = []
+
+    def skip_many(ids: Sequence[str]) -> set[str]:
+        calls.append(tuple(ids))
+        return {email_id for email_id in ids if email_id == "m2"}
+
+    service = FakeGmailService(pages)
+    result = _client(service, tmp_path).list_message_ids(10, skip_many=skip_many)
+    assert result == ["m1", "m3", "m4"]
+    assert calls == [("m1", "m2"), ("m3", "m4")]
 
 
 def test_limit_stops_without_fetching_another_page(tmp_path: Path) -> None:
@@ -301,3 +325,55 @@ def test_naukri_url_from_html_normalizes(tmp_path: Path) -> None:
         "https://www.naukri.com/job-listings?jobId=778899",
         "naukri:778899",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Received date (Gmail internalDate, fallback Date header)
+# --------------------------------------------------------------------------- #
+
+
+def _dated_message(internal: str | int | None, date_header: str | None) -> dict[str, Any]:
+    headers = [{"name": "Date", "value": date_header}] if date_header is not None else []
+    message = _message(headers, [_part("text/plain", "body")])
+    if internal is not None:
+        message["internalDate"] = internal
+    return message
+
+
+def test_internal_date_is_parsed_from_epoch_milliseconds(tmp_path: Path) -> None:
+    expected = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    epoch_ms = int(expected.timestamp() * 1000)
+    for value in (str(epoch_ms), epoch_ms):
+        service = FakeGmailService([], {"m1": _dated_message(value, "ignored header")})
+        assert _client(service, tmp_path).get_message("m1").received_at == expected
+
+
+def test_missing_internal_date_falls_back_to_date_header(tmp_path: Path) -> None:
+    service = FakeGmailService([], {"m1": _dated_message(None, "Thu, 26 Nov 2026 10:00:00 +0000")})
+    received = _client(service, tmp_path).get_message("m1").received_at
+    assert received == datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+
+
+def test_invalid_internal_date_falls_back_to_date_header(tmp_path: Path) -> None:
+    service = FakeGmailService(
+        [], {"m1": _dated_message("not-a-number", "Thu, 26 Nov 2026 10:00:00 +0000")}
+    )
+    received = _client(service, tmp_path).get_message("m1").received_at
+    assert received == datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+
+
+def test_naive_date_header_is_treated_as_utc(tmp_path: Path) -> None:
+    service = FakeGmailService([], {"m1": _dated_message(None, "Thu, 26 Nov 2026 10:00:00")})
+    received = _client(service, tmp_path).get_message("m1").received_at
+    assert received == datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("internal", "header"),
+    [("bad", "not a date"), (None, None), (None, "not a date"), ("bad", None)],
+)
+def test_unparsable_dates_give_none(
+    internal: str | None, header: str | None, tmp_path: Path
+) -> None:
+    service = FakeGmailService([], {"m1": _dated_message(internal, header)})
+    assert _client(service, tmp_path).get_message("m1").received_at is None

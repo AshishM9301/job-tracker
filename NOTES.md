@@ -4,7 +4,7 @@
 
 **Tasks 1–9 complete. Fix 4 (worker commits), fix 5 (HTML links preserved) and fix 6
 (verified links + resolver + source-email fallback) applied; fix 7 applied to the
-still-uncommitted fix-6 tree.** The stack builds and runs:
+fix-6 tree and both committed in `69ec0b6`.** The stack builds and runs:
 `db` is healthy, `migrate` applies
 the initial migration and exits 0, `web` serves the working `/` jobs table, the
 kanban `/board` and `/jobs/[id]` detail page, and `/emails` with the optional
@@ -23,8 +23,8 @@ handed to the extractor, so HTML-only alerts (notably Naukri) can produce real l
 Fix 6 adds a deterministic URL policy, an index-only local-Ollama resolver for links
 the extractor missed, and a "View source email" fallback on the job detail page when a
 job has no link. Fix 7 corrects the resolver's position-to-index mapping, rejects legacy
-numeric hosts and removes the remaining SPEC drift. The whole fix-6 + fix-7 tree is
-still uncommitted and blocked until the owner commits and re-reviews it.
+numeric hosts and removes the remaining SPEC drift. Fix 6 + fix 7 are committed in
+`69ec0b6`; `REVIEW.md` has no BLOCKER and no open SHOULD FIX for them.
 
 Task 10 (opt-in Gmail drafts) is **implemented and verified offline**: separate
 compose scope/token, server-built preview, one draft per job stored in `jobs.draft_id`,
@@ -32,12 +32,162 @@ and no send path. Its checkbox stays unchecked because the live draft must be cr
 and reviewed by the owner. Live read-only Gmail access is still pending owner action,
 and the live draft verification is blocked until jobs actually persist (fix 4).
 
-Next action: **owner action** — rebuild and restart the worker
-(`docker compose up -d --build worker`) and run one sync; jobs then appear on `/`.
+Task 11 (source email in the row, received date, automatic status) is applied in
+this session: the jobs table and detail page link the source email, show when Gmail
+received it, and a consistent status email advances one matching job forward-only.
+Sync is cheaper (one batched ledger query per page, no `updated_at` write on a
+no-op fill). Migration `0001` is generated but **not applied**; the owner applies it
+with `docker compose up -d --build`. Task 10's checkbox stays unchecked pending the
+owner's live draft verification.
+
+Next action: **owner action** — rebuild and restart the stack with
+`docker compose up -d --build` (the `migrate` service applies `0001` before
+web/worker), then run one sync; jobs then appear on `/`.
 After that, run `python scripts/gmail_compose_auth.py`, opt in with
 `docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
 draft on a job detail page, and verify it appears exactly once in Gmail before sending
 manually. No automated send exists or is planned.
+
+---
+
+## Session notes — task 11 (source email, received date, auto status)
+
+**Owner's four requests.** (1) Show the source email link in the jobs table row,
+not only on the detail page; (2) store and show when Gmail actually received the
+mail, separate from "Added" (worker insert) and "Updated"; (3) when a thank-you /
+application-confirmation email arrives, move the matching job from `new` to
+`applied` automatically (and handle interview/rejection/offer too), while manual
+status changes still win; (4) make sync cheaper and more accurate without
+risking Gmail API problems. The first three are implemented here. For the fourth
+this session takes only the safe cost fixes; a Gmail history cursor is
+deliberately **not** added.
+
+**Accepted non-goals.** No URL fetching, crawling, DNS lookup or reputation
+service (unchanged from fix 6). No live Gmail, Ollama or database calls: no
+`worker`/`queue-worker` compose service, no real batch, no auth helper. No
+migration applied — `0001` is generated, reviewed and left in the tree; the
+owner applies it with `docker compose up -d --build` (`migrate` runs before
+web/worker). No schema change to `jobs` or `status_history`; only
+`processed_emails.received_at`. No change to extraction rules 1–9, the link
+resolver, the URL policy, dedupe keys, the filter, retries, the lookback window,
+the queue or the drafts feature (task 10 untouched). No new dependency; no host
+Python or Node/npm.
+
+**`status_signal` contract.** `Extraction.status_signal` is required and nullable
+(`Literal["applied","screening","interview","offer","rejected"] | None`); rule 10
+tells the model to use `applied` only for a confirmation that an application was
+received/submitted, `screening` for under-review/shortlisted, `interview` for an
+invitation, `offer` for an offer, `rejected` for a rejection, and `null` for
+alerts, outreach, newsletters and anything not explicit. `eval.py` now checks
+the field too. `effective_status_signal` honours it only for
+`application_update` → `applied`/`screening`/`offer`, `interview_invite` →
+`interview`, `rejection` → `rejected`; everything else (including recruiter
+outreach, which is never an offer) falls back to the normal upsert.
+
+**Forward-only transitions (`status.py`).** `applied` accepts `new`/`saved`;
+`screening` also accepts `applied`; `interview` also accepts `screening`;
+`offer` also accepts `interview`; `rejected` accepts every earlier state and is
+terminal. Same-state is a no-op; `interview`/`offer` are never downgraded to
+`applied`; manual changes keep priority. Every automatic change appends one
+`status_history` row with `note = "auto: <email_type> <email_id>"` and sets
+`applied_at` only on the first transition into `applied` (`COALESCE`, so an
+earlier value is preserved). A job created directly by a status email records
+its initial status (e.g. `applied`) in that first history row — no synthetic
+`new` row.
+
+**Matching order and ambiguity.** Dedupe key (`normalize_link`) → exact
+`lower(company)`/`lower(title)` → candidates with the same lowercased title
+(limit 50) whose `normalize_company` matches the extracted company. `normalize_company`
+casefolds, collapses whitespace, drops punctuation and strips only trailing
+legal suffixes (`pvt ltd`, `private limited`, `ltd`, `limited`, `llc`, `inc`,
+`corp`, `corporation`); it does **not** strip `technologies`/`solutions`.
+`normalize_title` keeps `+`/`#` for C++/C#. Two exact matches or several
+normalized matches are ambiguous → the job is skipped (no insert, no change).
+A `jobs_link_unique` violation rolls back to a savepoint, adopts the row owning
+that link and applies the same transition; it never fails the email.
+
+**Wafer Technologies acceptance case.** Seed `title="Data Analyst"`,
+`company="Wafer Technologies Pvt Ltd"`, `location="Hyderabad"`, `status="new"`
+with a text dedupe key; call `apply_email_status` with an `application_update`
+confirmation (`applied`, `company="Wafer Technologies"`, same title, no
+location/link). The existing row becomes `applied`, `applied_at` is set, exactly
+one history row starts `auto: application_update`, and no duplicate job exists.
+This is an opt-in `test_db.py` case and stays **skipped** here because `0001` is
+not applied (`RUN_DB_TESTS=1` was not run).
+
+**`received_at`.** Sourced from the top-level Gmail `internalDate` (epoch ms),
+falling back to the `Date` header (naive → UTC); unparsable values give `null`.
+The column on `processed_emails` is nullable with no backfill — old rows show
+"—" in the table/detail. A retry keeps the first observed value
+(`COALESCE(existing, excluded)`). It is the arrival time of the email that
+created the job (`jobs.email_id`), not of a later status email; that email's id
+is in the `auto:` history note. `created_at`/`updated_at` remain separate.
+
+**Source-email URL.** `web/src/lib/source-email.ts` returns
+`https://mail.google.com/mail/u/0/#all/${encodeURIComponent(emailId)}` for an id
+and `null` otherwise, with a fixed host. The table adds an `Open` column and the
+detail a permanent "Open in Gmail" row; both use `target="_blank"` and
+`rel="noopener noreferrer"`. The detail Posting row now shows only `job.link` or
+"—"; the raw Email id row is kept for debugging.
+
+**Sync-cost decision.** `list_message_ids` calls `skip_many` once per 100-message
+page, so the pipeline does one `SELECT … WHERE email_id = ANY(%s)` per page
+instead of one `is_processed` query per message. `updated_at` changes only when
+an upsert actually fills `location`/`apply_email`/`link`. No history cursor:
+Gmail prices `messages.list` at ≈1 quota unit per page and `messages.get` at
+≈5 units per message, so a 500-message run spends ~2 500 get units against only
+a handful of list units; the project's daily quota is large (10^9) and the
+per-user rate is the binding limit, not list calls. Advancing a cursor past
+messages the 500/run cap left unprocessed would silently drop mail, so it is
+not worth a few list units. Safe future design: persist a `historyId` and
+advance it **only after a fully drained, failure-free run**, falling back to the
+fixed `GMAIL_LOOKBACK_DAYS` window on 404/expired history or any partial run;
+decision 6 (fixed lookback, ledger-only skips) is unchanged.
+
+**Files created.** `worker/src/worker/status.py`, `worker/tests/test_status.py`,
+`web/src/lib/source-email.ts`, `web/src/lib/source-email.test.ts`, plus the
+generated `web/drizzle/0001_omniscient_songbird.sql`, `web/drizzle/meta/_journal.json`
+and `web/drizzle/meta/0001_snapshot.json`.
+
+**Files edited.** `worker/src/worker/{models,extractor,eval,gmail_client,db,pipeline}.py`,
+`worker/tests/{fakes,test_gmail_client,test_extractor,test_pipeline,test_db}.py`, all
+16 `worker/tests/samples*/**.expected.json`, `web/src/server/db/schema.ts`,
+`web/src/server/trpc/contracts.ts`, `web/src/server/jobs/{queries,detail,map,mutations}.ts`,
+`web/src/components/jobs/{JobsTable,JobDetailView}.tsx`,
+`web/src/server/jobs/map.test.ts`, `web/src/lib/board.test.ts`, `SPEC.md`
+(§5.2, §5.3, §6.1, §6.2, §7.2, §9, §10 and new decision 30 only), this file.
+Unchanged: the link resolver, URL policy, filter, dedupe keys, lookback, retries,
+queue, drafts feature (task 10), `REVIEW.md`, `prompts/**`, package manifests,
+Dockerfiles, `.dockerignore` files, compose files, secrets and `.env`.
+
+**Commands and exact results** (intermediate targeted runs used source bind
+mounts for fast iteration; every command below used the baked images):
+
+| Command | Result |
+|---|---|
+| `git status`; `git --no-pager log --oneline -10` | only `?? prompts/task-11.md`; HEAD `69ec0b6` |
+| `docker build -t job-tracker-worker ./worker` | pass |
+| `docker run --rm job-tracker-worker pytest tests/test_status.py tests/test_gmail_client.py tests/test_extractor.py tests/test_pipeline.py -q` | **223 passed** |
+| `docker run --rm job-tracker-worker pytest` | **369 passed, 19 skipped** (baseline 253/13; the 19 skips are the opt-in DB cases, including 6 new ones) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | `All checks passed!` |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | `39 files already formatted` |
+| `docker build --target builder -t job-tracker-web-builder ./web` | pass (build runs `next build`, green before and after the web edits) |
+| `docker run --rm -e DATABASE_URL=<dummy localhost URL> -v "${PWD}/web/drizzle:/app/drizzle" job-tracker-web-builder npm run db:generate` | generated `0001_omniscient_songbird.sql`: `ALTER TABLE "processed_emails" ADD COLUMN "received_at" timestamp with time zone;`; `_journal.json` and `0001_snapshot.json` updated; no DB connection |
+| `docker run --rm job-tracker-web-builder npm test` | **128 passed (18 files)** (baseline 124 / 17 files); pre-existing non-fatal Vite config warning |
+| `docker run --rm job-tracker-web-builder npm run typecheck` | pass (`tsc --noEmit`) |
+| `docker run --rm job-tracker-web-builder npm run lint` | pass — no ESLint warnings or errors (only `next lint` deprecation notice) |
+| `docker run --rm job-tracker-web-builder npm run build` | pass |
+
+No `.env` or `secrets/` value was read or printed, no live Gmail or Ollama call
+ran, no URL was fetched, no DB migration was applied and no row was written,
+updated or deleted. Nothing was committed or staged. The `DATABASE_URL` used for
+`db:generate` was a dummy localhost URL required by `drizzle.config.ts`;
+`drizzle-kit generate` does not connect.
+
+**Owner action.** Run `docker compose up -d --build`; the `migrate` service
+applies `0001` before web/worker start. Old rows show "—" for Email received
+(no backfill). Live verification of automatic status needs a future confirmation
+email; the existing 11 Naukri rows and their links are unchanged.
 
 ---
 
@@ -1010,6 +1160,24 @@ task before the previous one's definition of done is met.
 - **Outputs:** drafts visible in Gmail, human sends manually.
 - **Done when:** the draft appears in Gmail exactly once per job, the readonly token is
   untouched, and there is no code path that calls `messages.send`.
+
+### [x] 11. source email in the row, received date, automatic status
+
+- **Inputs:** tasks 4–6 and fix 6/7; `worker/src/worker/{gmail_client,extractor,models,pipeline,db,status}.py`,
+  `web/src/server/trpc/contracts.ts`, `web/src/server/jobs/*`, both jobs components,
+  `web/src/server/db/schema.ts` and generated `web/drizzle/0001`.
+- **Do:** add `status_signal` to the extraction contract and rule 10; parse Gmail
+  `internalDate` (fallback `Date` header) into `processed_emails.received_at`;
+  advance the single matching job forward-only from a consistent signal with an
+  `auto:` history note; join the source email/received date into summaries and
+  details; batch the ledger check per page and skip no-op `updated_at` writes.
+- **Outputs:** source-email links and received/updated dates in the table/detail,
+  automatic status from confirmation mail, cheaper sync, generated-but-unapplied
+  migration `0001`.
+- **Done when:** worker/web tests, typecheck, lint and build pass; the opt-in DB
+  cases (including the Wafer acceptance case) stay skipped until `0001` is applied;
+  the owner applies `0001` with `docker compose up -d --build` and verifies a
+  future confirmation email. No Gmail history cursor was added (see SPEC decision 30).
 
 ---
 

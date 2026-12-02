@@ -97,7 +97,7 @@ def test_schema_is_strict_at_the_top_level() -> None:
     schema = extraction_json_schema()
 
     assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == {"is_job_related", "email_type", "jobs"}
+    assert set(schema["required"]) == {"is_job_related", "email_type", "status_signal", "jobs"}
 
 
 def test_job_schema_has_no_posted_date() -> None:
@@ -108,6 +108,33 @@ def test_job_schema_has_no_posted_date() -> None:
         "link",
         "apply_email",
     }
+
+
+def test_invalid_status_signal_is_rejected() -> None:
+    expected = _sample_expected(next(p for p in sample_paths() if p.stem == "rejection"))
+    invalid = {**expected, "status_signal": "hired"}
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _chat_response(json.dumps(invalid))
+
+    with pytest.raises(InvalidExtractionError) as exc:
+        extract_email("some fake email body", client=_client(handler))
+
+    assert len(requests) == 2
+    assert "status_signal" in str(exc.value)
+
+
+def test_missing_status_signal_is_rejected() -> None:
+    expected = _sample_expected(next(p for p in sample_paths() if p.stem == "rejection"))
+    missing = {key: value for key, value in expected.items() if key != "status_signal"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat_response(json.dumps(missing))
+
+    with pytest.raises(InvalidExtractionError, match="status_signal: Field required"):
+        extract_email("some fake email body", client=_client(handler))
 
 
 # --------------------------------------------------------------------------- #
@@ -405,6 +432,7 @@ def _extraction(*, is_job_related: bool = True) -> Extraction:
         {
             "is_job_related": is_job_related,
             "email_type": "job_alert" if is_job_related else "other",
+            "status_signal": None,
             "jobs": jobs,
         }
     )
@@ -460,6 +488,7 @@ def _null_link_expected(*, link: str | None = None) -> dict[str, Any]:
     return {
         "is_job_related": True,
         "email_type": "job_alert",
+        "status_signal": None,
         "jobs": [
             {
                 "title": "Engineer",
@@ -508,6 +537,7 @@ def _mixed_link_expected() -> dict[str, Any]:
     return {
         "is_job_related": True,
         "email_type": "job_alert",
+        "status_signal": None,
         "jobs": [
             {
                 "title": "Lead",

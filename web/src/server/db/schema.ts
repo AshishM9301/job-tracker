@@ -88,6 +88,8 @@ export const processedEmails = pgTable(
     attempts: integer("attempts").notNull().default(0),
     /** Truncated error class/message. Never email content. */
     error: text("error"),
+    /** When Gmail received the email (worker internalDate, fallback Date header). */
+    receivedAt: timestamp("received_at", { withTimezone: true }),
     processedAt: timestamp("processed_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("processed_emails_processed_at_idx").on(table.processedAt.desc())],

@@ -1,6 +1,7 @@
 {
   "is_job_related": true,
   "email_type": "recruiter_message",
+  "status_signal": null,
   "jobs": [
     {
       "title": "Senior Systems Engineer",

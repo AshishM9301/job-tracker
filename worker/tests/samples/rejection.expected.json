@@ -1,6 +1,7 @@
 {
   "is_job_related": true,
   "email_type": "rejection",
+  "status_signal": "rejected",
   "jobs": [
     {
       "title": "Site Reliability Engineer",

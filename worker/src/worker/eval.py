@@ -34,7 +34,7 @@ SAMPLES_DIR = next(
 )
 EXPECTED_SUFFIX = ".expected.json"
 JOB_FIELDS = ("title", "company", "location", "link", "apply_email")
-FIELDS = ("is_job_related", "email_type", "n_jobs", *JOB_FIELDS)
+FIELDS = ("is_job_related", "email_type", "status_signal", "n_jobs", *JOB_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +83,7 @@ def _compare(
 
     check("is_job_related", expected["is_job_related"], actual.is_job_related)
     check("email_type", expected["email_type"], actual.email_type)
+    check("status_signal", expected["status_signal"], actual.status_signal)
     exp_jobs: list[dict[str, Any]] = expected["jobs"]
     act_jobs: list[dict[str, Any]] = [job.model_dump() for job in actual.jobs]
     check("n_jobs", len(exp_jobs), len(act_jobs))

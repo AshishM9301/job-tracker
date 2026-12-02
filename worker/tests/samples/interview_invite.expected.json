@@ -1,6 +1,7 @@
 {
   "is_job_related": true,
   "email_type": "interview_invite",
+  "status_signal": "interview",
   "jobs": [
     {
       "title": "Data Analyst",

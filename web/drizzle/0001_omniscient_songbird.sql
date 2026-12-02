@@ -1,0 +1,1 @@
+ALTER TABLE "processed_emails" ADD COLUMN "received_at" timestamp with time zone;

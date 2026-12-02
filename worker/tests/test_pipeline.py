@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -29,11 +30,18 @@ def _settings() -> Settings:
     )
 
 
-def _extraction(*, related: bool = True, jobs: int = 1) -> Extraction:
+def _extraction(
+    *,
+    related: bool = True,
+    jobs: int = 1,
+    signal: str | None = None,
+    email_type: str | None = None,
+) -> Extraction:
     return Extraction.model_validate(
         {
             "is_job_related": related,
-            "email_type": "job_alert" if related else "other",
+            "email_type": email_type or ("job_alert" if related else "other"),
+            "status_signal": signal,
             "jobs": [
                 {
                     "title": f"Engineer {index}",
@@ -116,6 +124,7 @@ def test_ledger_ids_are_skipped_during_pagination() -> None:
     messages = {"w2": raw_email("w2")}
     report, gmail, store = _run(["w1", "w2"], messages, store=store)
     assert gmail.skipped == ["w2"]
+    assert len(gmail.skip_many_calls) == 1
     assert report.fetched == 1
     assert store is not None
 
@@ -277,3 +286,49 @@ def test_default_extractor_uses_one_client_and_one_check(
     assert checks == [1]
     assert closes == [1]
     assert seen_clients == [clients[0], clients[0]]
+
+
+def test_status_email_uses_apply_email_status() -> None:
+    extraction = _extraction(email_type="application_update", signal="applied")
+    _report, _gmail, store = _run(
+        ["m1"], {"m1": raw_email("m1")}, extract_fn=lambda _body: extraction
+    )
+    assert len(store.status_calls) == 1
+    email_id, used_extraction, source = store.status_calls[0]
+    assert (email_id, source) == ("m1", "linkedin")
+    assert used_extraction is extraction
+    assert store.upserts == []
+    assert store.mark_calls == [("m1", "ok", None)]
+
+
+def test_inconsistent_signal_falls_back_to_upsert_jobs() -> None:
+    extraction = _extraction(email_type="job_alert", signal="applied")
+    _report, _gmail, store = _run(
+        ["m1"], {"m1": raw_email("m1")}, extract_fn=lambda _body: extraction
+    )
+    assert store.status_calls == []
+    assert len(store.upserts) == 1
+    assert store.mark_calls == [("m1", "ok", None)]
+
+
+def test_received_date_is_recorded_for_skipped_failed_and_ok() -> None:
+    received = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    messages = {
+        "filter": raw_email(
+            "filter",
+            sender="Someone <user@random.example.org>",
+            subject="Hi",
+            body="Nothing here",
+            received_at=received,
+        ),
+        "invalid": raw_email("invalid", body="invalid body", received_at=received),
+        "ok": raw_email("ok", body="ok body", received_at=received),
+    }
+
+    def extract_fn(body: str) -> Extraction:
+        if body == "invalid body":
+            raise InvalidExtractionError("jobs: Field required")
+        return _extraction()
+
+    _report, _gmail, store = _run(["filter", "invalid", "ok"], messages, extract_fn=extract_fn)
+    assert store.received == {"filter": received, "invalid": received, "ok": received}

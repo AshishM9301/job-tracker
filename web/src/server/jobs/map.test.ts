@@ -52,6 +52,9 @@ describe("toJobSummary", () => {
       postedDate: null,
       appliedAt: "2026-11-22T10:00:00.000Z",
       createdAt: "2026-11-20T10:00:00.000Z",
+      emailId: "email-a",
+      emailReceivedAt: null,
+      updatedAt: "2026-11-21T10:00:00.000Z",
     });
   });
 });
@@ -82,5 +85,12 @@ describe("toJobDetail", () => {
     });
     expect(detail.history.map((entry) => entry.status)).toEqual(["new", "applied"]);
     expect(detail.history[1]?.note).toBe("Applied via smoke");
+  });
+
+  it("maps the source email's received date into the detail", () => {
+    const received = new Date("2026-11-19T08:30:00Z");
+    const detail = toJobDetail(row, history.map(toStatusHistoryEntry), received);
+    expect(detail.emailReceivedAt).toBe("2026-11-19T08:30:00.000Z");
+    expect(detail.emailId).toBe("email-a");
   });
 });

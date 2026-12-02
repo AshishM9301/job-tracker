@@ -1,5 +1,6 @@
 {
   "is_job_related": false,
   "email_type": "other",
+  "status_signal": null,
   "jobs": []
 }

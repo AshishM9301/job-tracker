@@ -31,6 +31,7 @@ from worker.gmail_client import (
 )
 from worker.models import Extraction
 from worker.ollama_client import OllamaClient
+from worker.status import effective_status_signal
 
 logger = logging.getLogger(__name__)
 
@@ -69,14 +70,16 @@ def _process_one(
         return
 
     if not is_candidate(EmailHeaders(raw.sender, raw.subject, raw.body)):
-        store.mark_processed(email_id, "skipped")
+        store.mark_processed(email_id, "skipped", received_at=raw.received_at)
         report.skipped_by_filter += 1
         return
 
     try:
         extraction = extract_fn(raw.body)
     except InvalidExtractionError as exc:
-        store.mark_processed(email_id, "failed", _content_free_error(exc))
+        store.mark_processed(
+            email_id, "failed", _content_free_error(exc), received_at=raw.received_at
+        )
         report.llm_failed += 1
         return
     except TransientExtractionError as exc:
@@ -84,13 +87,18 @@ def _process_one(
         return
 
     if not extraction.is_job_related:
-        store.mark_processed(email_id, "skipped")
+        store.mark_processed(email_id, "skipped", received_at=raw.received_at)
         report.skipped_by_llm += 1
         return
 
+    signal = effective_status_signal(extraction.email_type, extraction.status_signal)
     with store.transaction():
-        results = store.upsert_jobs(email_id, extraction, source_for_sender(raw.sender))
-        store.mark_processed(email_id, "ok")
+        source = source_for_sender(raw.sender)
+        if signal is not None:
+            results = store.apply_email_status(email_id, extraction, source)
+        else:
+            results = store.upsert_jobs(email_id, extraction, source)
+        store.mark_processed(email_id, "ok", received_at=raw.received_at)
     report.jobs_inserted += sum(1 for result in results if result.inserted)
     report.jobs_updated += sum(1 for result in results if not result.inserted)
 
@@ -136,7 +144,7 @@ def run_batch(
             window_ids = gmail.list_message_ids(
                 after_epoch,
                 limit=MAX_MESSAGES_PER_RUN - len(ids),
-                skip=store.is_processed,
+                skip_many=store.processed_ids,
             )
             seen = set(ids)
             for email_id in window_ids:
