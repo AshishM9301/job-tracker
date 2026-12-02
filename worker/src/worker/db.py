@@ -55,9 +55,9 @@ UPDATE jobs SET
     apply_email = COALESCE(apply_email, %s),
     link = COALESCE(link, %s),
     updated_at = CASE
-      WHEN (location IS NULL AND %s IS NOT NULL)
-        OR (apply_email IS NULL AND %s IS NOT NULL)
-        OR (link IS NULL AND %s IS NOT NULL)
+      WHEN (location IS NULL AND %s::text IS NOT NULL)
+        OR (apply_email IS NULL AND %s::text IS NOT NULL)
+        OR (link IS NULL AND %s::text IS NOT NULL)
       THEN now() ELSE updated_at END
 WHERE link = %s
 RETURNING id
@@ -303,7 +303,7 @@ class JobStore:
                         row = matches[0]
                 if row is None:
                     cur.execute(
-                        "SELECT id, status FROM jobs WHERE lower(title) = lower(%s) "
+                        "SELECT id, status, company FROM jobs WHERE lower(title) = lower(%s) "
                         "LIMIT 50 FOR UPDATE",
                         (job.title,),
                     )

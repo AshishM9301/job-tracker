@@ -40,6 +40,15 @@ no-op fill). Migration `0001` is generated but **not applied**; the owner applie
 with `docker compose up -d --build`. Task 10's checkbox stays unchecked pending the
 owner's live draft verification.
 
+Fix 8 rewrites task 11's one SHOULD FIX opt-in DB test so each scenario has its
+own title and the ambiguity case matches the company exactly. Fix 9 repairs the
+two production BLOCKERs that blocked that test (`KeyError: 'company'` and
+`IndeterminateDatatype` in the link-conflict CASE): the targeted DB tests now pass
+and task 11's SHOULD FIX is resolved pending owner re-review. The full opt-in DB
+suite is **blocked on owner migration** — the current database lacks `0001`
+(`processed_emails.received_at` missing), and no other failure remains. Nothing
+was migrated; see the Release gate section below before changing `db.py` again.
+
 Next action: **owner action** — rebuild and restart the stack with
 `docker compose up -d --build` (the `migrate` service applies `0001` before
 web/worker), then run one sync; jobs then appear on `/`.
@@ -47,6 +56,141 @@ After that, run `python scripts/gmail_compose_auth.py`, opt in with
 `docker compose -f docker-compose.yml -f docker-compose.drafts.yml up -d web`, create a
 draft on a job detail page, and verify it appears exactly once in Gmail before sending
 manually. No automated send exists or is planned.
+
+---
+
+## Session notes — fix 9 (task-11 review BLOCKERs)
+
+**BLOCKER 1 — missing SELECT column.** In `apply_email_status` step 3 the
+normalized-company branch selected only `id, status`, but the comprehension read
+`candidate["company"]`. Every normalized-company match raised `KeyError:
+'company'`, escaped the per-job savepoint, rolled the email back and aborted the
+batch. That is the acceptance path (`Wafer Technologies` vs `Wafer Technologies
+Pvt Ltd`), so automatic status was broken and the fix-8 DB test could not reach
+any of its assertions.
+
+**BLOCKER 2 — untyped CASE parameters.** `_UPDATE_BY_LINK_SQL`'s `updated_at`
+CASE compared three bare `%s` values with `IS NOT NULL`; Postgres cannot infer a
+type for a parameter used only that way, so the link-conflict fallback raised
+`IndeterminateDatatype: could not determine data type of parameter $4` and
+aborted the email, breaking the "link conflict never fails the email" rule. The
+`COALESCE` and `WHERE link` placeholders already inferred their types and were
+not the defect.
+
+**Fixes.** Added `company` to the step-3 SELECT so it matches what the
+comprehension reads, and cast the three CASE parameters to `%s::text`. The call
+site still passes seven values in the same order. Matching order, dedupe/exact/
+normalized branches, `LIMIT 50`, `FOR UPDATE`, the ambiguity no-op, forward-only
+transitions, the `auto:` note, `applied_at`, `updated_at` semantics and the
+link-conflict "never fail the email" rule are all unchanged. This resolves both
+BLOCKERs and both SHOULD FIX items (SHOULD FIX 1 by verification, SHOULD FIX 2 by
+the release gate below); no test-side correction was needed.
+
+**Files edited.** `worker/src/worker/db.py` (only the two fixes), `NOTES.md`.
+Unchanged: `worker/tests/test_db.py` (the fix-8 test is kept exactly as written),
+every other test and all other `worker/src/worker/**` files, `SPEC.md`,
+`REVIEW.md`, `prompts/**`, the drafts feature (task 10), `web/**`,
+`web/drizzle/**`, compose files, Dockerfiles, `.dockerignore` files, manifests
+and secrets. The uncommitted fix-8 tree was not staged, reverted or rewritten.
+
+**Commands and exact results.**
+
+| Command | Result |
+|---|---|
+| `git status`; `git --no-pager log --oneline -10` | `M NOTES.md`, `M REVIEW.md`, `M worker/tests/test_db.py`, `?? prompts/fix-8.md`, `?? prompts/fix-9.md`; HEAD `513007c` |
+| Before fix: targeted opt-in DB command (`-k "wafer_confirmation or status_transitions_are_forward_only or status_confirmation_with_no_match or forced_link_conflict_updates_existing_row"`) | `3 failed, 1 passed, 384 deselected` — 2 × `KeyError: 'company'` (Wafer, fix-8 transitions test), 1 × `IndeterminateDatatype` (link conflict), 1 passed (no-match insert) |
+| `docker build -t job-tracker-worker ./worker` | pass |
+| After fix: same targeted opt-in DB command | **4 passed, 384 deselected** (the fix-8 test now reaches and passes its assertions) |
+| Full DB suite after fix | **Blocked**: `11 failed, 8 passed, 369 deselected` — every failure is `UndefinedColumn: column "received_at" of relation "processed_emails" does not exist`; no `KeyError` or `IndeterminateDatatype` remains. Migration not applied. |
+| `docker run --rm job-tracker-worker pytest` | **369 passed, 19 skipped** (unchanged baseline) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | `All checks passed!` |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | `39 files already formatted` |
+
+**Release gate.** Any change to `worker/src/worker/db.py` must be verified before
+commit with:
+
+```powershell
+docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q
+```
+
+The default offline suite skips every DB case, so it cannot catch a missing
+SELECT column or an untyped parameter — this review found both only under
+`RUN_DB_TESTS=1`. The gate is currently **blocked on owner migration**: `0001`
+is not applied in the local DB, so the full suite still reports 11
+`UndefinedColumn` failures. Do not migrate in a verification session.
+
+No `.env` or `secrets/` value was read or printed; no live Gmail or Ollama call
+ran, no worker/queue-worker service was started normally, no URL was fetched, no
+migration was applied and no DDL was issued. The opt-in runs wrote and cleaned up
+only rows with the fixture's `task4-<uuid>-` prefix; no other row was written or
+deleted. Nothing was committed or staged.
+
+**Owner action.** Re-review these fixes and the fix-8 test; then run
+`docker compose up -d --build` so `0001` is applied before re-running the full
+opt-in DB suite (expected all green). Task 10's checkbox stays unchecked for
+the owner's live draft verification.
+
+---
+
+## Session notes — fix 8 (task-11 review SHOULD FIX)
+
+**Finding.** `REVIEW.md` (task 11) has no BLOCKER and one SHOULD FIX:
+`test_status_transitions_are_forward_only_and_ambiguity_is_ignored` seeded the
+`interview` and `applied` rows with the same default `Data Analyst` /
+`Wafer Technologies Pvt Ltd`, so the later `applied → rejected` call could match
+both rows by normalized company and return `[]`, making `assert len(results) == 1`
+fail under `RUN_DB_TESTS=1`. The final "two exact matches" scenario was muddied
+by the same shared title. This session fixes only that test.
+
+**Fix (test-only).** Each scenario now owns its title: `Interview Role` for the
+no-op (`_confirmation(signal="applied", title="Interview Role")`, seeded company
+still `Wafer Technologies Pvt Ltd` so the normalized-company path is exercised),
+`Applied Role` for `applied → rejected` (`rejection`, title `Applied Role`), and
+two `Ambiguous Role` rows seeded with the exact confirmation company
+`Wafer Technologies` for the ambiguity case (step 2 now sees exactly two exact
+company/title matches). Assertions are unchanged in strength: `[]` and status
+`interview`, one result with `job_id == applied_id` and status `rejected`, and
+`[]` with both ambiguous rows still `new`. Helper signatures were not changed.
+
+**Files edited.** `worker/tests/test_db.py` (only that one test), `NOTES.md`.
+Unchanged: production code (`worker/src/worker/**`, including `db.py`, `status.py`
+and `pipeline.py`), matching order, transition rules, `auto:` note, `applied_at`,
+all other tests, `SPEC.md`, `REVIEW.md`, `prompts/**`, `web/**`, compose files,
+manifests, dockerfiles and the task-10 drafts feature.
+
+**Out-of-scope defects surfaced by the opt-in run.** (1) `db.py::apply_email_status`
+step 3 selects only `id, status` but reads `candidate["company"]`, so every
+normalized-company match raises `KeyError: 'company'` before the described
+ambiguity assertion can be reached — this was the actual before-fix failure.
+(2) `_UPDATE_BY_LINK_SQL`'s new `updated_at` CASE uses untyped `%s` parameters in
+bare comparisons, so the link-conflict fallback raises `IndeterminateDatatype:
+could not determine data type of parameter $4`. Both need a separate authorized
+session; this fix-8 scope forbids production edits.
+
+**Commands and exact results.**
+
+| Command | Result |
+|---|---|
+| `git status`; `git --no-pager log --oneline -10` | only `?? prompts/fix-8.md`; HEAD `513007c` |
+| Before fix: `docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q -k status_transitions_are_forward_only_and_ambiguity_is_ignored` | `1 failed, 387 deselected` — `KeyError: 'company'` at `db.py:314` (not the review's `assert len(results) == 1`) |
+| `docker build -t job-tracker-worker ./worker` | pass (test image rebuilt after the edit) |
+| After fix: same targeted DB command | `1 failed, 387 deselected` — same `KeyError: 'company'`, before any status assertion |
+| `docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q` | **Blocked**: `14 failed, 5 passed, 369 deselected` — 10 × `UndefinedColumn: column "received_at" of relation "processed_emails" does not exist` (`0001` not applied), 2 × `IndeterminateDatatype` (link-conflict CASE), 2 × `KeyError: 'company'` (normalized match, including this test) |
+| `docker run --rm job-tracker-worker pytest` | **369 passed, 19 skipped** (unchanged baseline; DB cases skipped) |
+| `docker run --rm job-tracker-worker ruff check --no-cache .` | `All checks passed!` |
+| `docker run --rm job-tracker-worker ruff format --check --no-cache .` | `39 files already formatted` |
+
+No `.env` or `secrets/` value was read or printed; no live Gmail or Ollama call
+ran, no worker/queue-worker service was started normally, no URL was fetched, no
+migration was applied and no DDL was issued. The opt-in runs wrote and cleaned up
+only rows with the fixture's `task4-<uuid>-` prefix; no other row was written or
+deleted. Nothing was committed or staged.
+
+**Owner action.** Re-review the test-only fix; run `docker compose up -d --build`
+so `0001` is applied before re-running the opt-in DB suite. Then decide whether
+to authorize a separate production fix for the `KeyError: 'company'` and
+`IndeterminateDatatype` defects above — the targeted test cannot pass until the
+first of those is fixed, and that change is outside this session's scope.
 
 ---
 
@@ -1178,6 +1322,23 @@ task before the previous one's definition of done is met.
   cases (including the Wafer acceptance case) stay skipped until `0001` is applied;
   the owner applies `0001` with `docker compose up -d --build` and verifies a
   future confirmation email. No Gmail history cursor was added (see SPEC decision 30).
+
+---
+
+## Release gate
+
+Before committing **any** change to `worker/src/worker/db.py`, run the opt-in DB
+suite:
+
+```powershell
+docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q
+```
+
+The offline suite (`pytest`, 369 passed / 19 skipped) skips every DB case, so it
+cannot catch SQL-only defects such as a missing SELECT column or an untyped
+parameter; fix 9 found exactly those two only under `RUN_DB_TESTS=1`. This gate
+is **blocked on owner migration** until `0001` is applied with
+`docker compose up -d --build`; do not apply a migration during verification.
 
 ---
 

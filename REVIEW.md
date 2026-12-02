@@ -1,73 +1,60 @@
-# Review — task 11 (source email, received date, automatic status)
+# Review — fix 8/9 (task-11 review blockers)
 
-Scope: uncommitted task-11 working tree vs `69ec0b6`. Read-only review: no
-docker/python/node/npm/pip was run; the `NOTES.md` results (369/19, ruff, 128,
-typecheck/lint/build, migration generation) are **unverified**. Only this file
-was written.
+Scope: uncommitted tree since `513007c` — `worker/src/worker/db.py`,
+`worker/tests/test_db.py`, `NOTES.md`, `REVIEW.md`; untracked
+`prompts/fix-8.md` and `prompts/fix-9.md` are task inputs. Read-only: no
+docker/python/node/npm/pip was run, so all test results below are as reported in
+`NOTES.md` and **unverified** here.
 
 ## BLOCKER
 
-None.
+None. Both fix-8 blockers are correctly repaired:
+- `worker/src/worker/db.py:306` now selects `company`, so the normalized-company
+  comprehension no longer raises `KeyError`.
+- `worker/src/worker/db.py:58-60` now casts the three CASE parameters to
+  `%s::text`, so the link-conflict UPDATE no longer raises `IndeterminateDatatype`.
 
 ## SHOULD FIX
 
-1. `worker/tests/test_db.py:497` — `test_status_transitions_are_forward_only_and_ambiguity_is_ignored`
-   - Wrong: the `interview` seed (line 502) and the `applied` seed (line 515) both
-     keep the default `title="Data Analyst"` / `company="Wafer Technologies Pvt Ltd"`.
-     For the `applied -> rejected` call (line 522), `apply_email_status` step 3 finds
-     two normalized company/title candidates and returns `[]` (ambiguous), so
-     `assert len(results) == 1` fails when `RUN_DB_TESTS=1`.
-   - Fix (text): give the interview seed a distinct title/company, or delete it
-     before the rejection case, so exactly one candidate matches `applied_id`.
+None found in the fix-8/9 diff.
 
 ## NOTE
 
-1. `worker/src/worker/status.py:78` — `normalize_title` is exported and tested but
-   never used by the worker; `db.py:306` matches with `lower(title)`. Titles differing
-   only by punctuation ("Data Analyst!" vs "Data Analyst") still miss. Use the helper
-   in the candidate filter or drop it and reconcile the task/SPEC wording.
-2. `worker/src/worker/db.py:307` — `apply_email_status` step 3 caps candidates at
-   `LIMIT 50`; a real match beyond 50 same-title rows is treated as no match and a
-   duplicate job is inserted. Narrow by company before the limit or document the bound.
-3. `worker/src/worker/db.py:349` — the new-row insert handles only
-   `jobs_link_unique`; a concurrent `jobs_dedupe_key_unique` violation re-raises. Under
-   the pipeline's "DB failures abort the run" policy that ends the batch; treat it like
-   the link conflict or document it.
-4. `worker/src/worker/db.py:279` — `apply_email_status` applies the signal to every
-   extracted job, while SPEC §5.2 says "the single matching job". A status email that
-   extracts several roles can advance each. Confirm this is intended or stop after the
-   first match.
-5. `worker/tests/test_db.py:544` — the second half of
-   `test_upsert_touches_updated_at_only_when_it_fills_a_value` compares `updated_at`
-   with `old` (2020) but the seeded row already has `now()`, so it passes even if the
-   CASE never bumps. Set that row's `updated_at = old` before the upsert.
-6. `worker/tests/test_db.py:473` — the "no duplicate" count is not scoped to the test
-   prefix (`lower(title) = 'Data Analyst'`); a leftover row makes it flaky. Add
-   `email_id LIKE prefix || '%'`.
-7. `worker/tests/fakes.py:66` — `FakeGmailClient` calls `skip_many` once with all ids,
-   not once per page like the real client; the per-page contract is tested only at the
-   Gmail-client level. Document the difference or make the fake paginate.
-8. `worker/tests/test_pipeline.py:289` — the status tests assert `status_calls` but not
-   that a status email's `received_at` reaches `mark_processed`; the received-date test
-   uses the upsert path. Add one status-path assertion.
-9. `web/src/server/jobs/{queries,detail,mutations}.ts` — the new left join and the
-   mutation received-date lookup have no DB-backed test; only pure mapping is covered.
-10. `web/src/components/jobs/{JobsTable,JobDetailView}.tsx` — the new columns/rows have
-    no component test.
-11. `worker/src/worker/db.py:321` — a matched existing row only changes status; it never
-    fills a missing `link`/`location`/`apply_email`. This follows task D3, but a
-    confirmation mail carrying the posting URL will not improve the row; document it.
+1. Release gate (`NOTES.md:109`) — the project requires the full opt-in DB suite
+   before committing any `db.py` change; it is still **unverified/blocked**:
+   `0001` is not applied, so the full suite reports 11 `UndefinedColumn`
+   (`received_at`) failures. The targeted 4-test run is reported green but was not
+   run here. Owner: apply `0001` with `docker compose up -d --build`, then run
+   `docker compose run --rm --no-deps -e RUN_DB_TESTS=1 worker pytest -m db -q`
+   before committing `db.py`.
+2. `worker/tests/test_db.py:535` — the ambiguous case now uses the exact company
+   for both rows, so "several exact matches" is covered but "several normalized
+   matches" is not. The interview/applied cases cover normalized matching but not
+   its ambiguity. Add a same-title pair whose companies differ only by a legal
+   suffix, or document the gap.
+3. `worker/src/worker/db.py:58-60` — the `link IS NULL AND %s::text IS NOT NULL`
+   branch is unreachable because `WHERE link = %s` guarantees a non-null link.
+   Harmless dead condition; consider removing it.
+4. `worker/tests/test_db.py:221` — `test_forced_link_conflict_updates_existing_row`
+   exercises the fixed UPDATE (seed has NULL location/apply_email) but never
+   asserts `updated_at` changed, so the bump the CASE exists for is untested.
+5. `worker/src/worker/db.py:349` (pre-existing, out of scope) — a concurrent
+   `jobs_dedupe_key_unique` violation is re-raised and aborts the batch; only link
+   conflicts are absorbed.
+6. `worker/src/worker/db.py:285` (pre-existing, out of scope) — the signal is
+   applied per extracted job, while SPEC §5.2 says "the single matching job"; a
+   multi-role status email can advance several rows.
+7. `worker/src/worker/db.py:307` (pre-existing) — `LIMIT 50` has no `ORDER BY`;
+   a match beyond the first 50 same-title rows is treated as no match.
+8. `worker/src/worker/status.py:78` (pre-existing) — `normalize_title` is tested
+   but unused by matching; `db.py` compares `lower(title)`.
+9. Scope/privacy/secrets — only `db.py`, `test_db.py`, `NOTES.md` and `REVIEW.md`
+   changed; the two `prompts/` files are task inputs. No email body, subject,
+   address or URL was added; `.env`, `secrets/`, compose files, Dockerfiles and
+   `gmail.readonly` are untouched. No scope violation.
+10. `NOTES.md` reports 4 targeted DB passes, 369/19 offline and ruff/format green;
+    all are **unverified** here.
 
-## Scope / privacy / secrets
-
-- The implementation changed only files in the task-11 allowlist; `prompts/**`, `.env`,
-  `secrets/`, compose files, Dockerfiles and manifests are untouched. This review wrote
-  only `REVIEW.md`.
-- New code adds no body, subject, sender, address or URL to logs or errors; the only new
-  persisted values are `received_at` and the `auto: <type> <id>` note (the job row shape
-  is unchanged).
-- `gmail.readonly`, retries, lookback, dedupe keys, filter, URL policy and resolver
-  are unchanged.
-
-Verdict: **FIX FIRST** (one opt-in DB test; the default worker/web suite is unaffected).
+Verdict: **SAFE TO COMMIT** — the two production defects and the fix-8 test are
+correct; the only open item is the owner-gated full DB release gate (NOTE 1).
 STOP

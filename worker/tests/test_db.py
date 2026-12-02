@@ -498,15 +498,22 @@ def test_status_transitions_are_forward_only_and_ambiguity_is_ignored(
     db: tuple[JobStore, str],
 ) -> None:
     store, prefix = db
+    # Each scenario owns its title so a row from another case cannot join its
+    # candidate set. The two legal-suffix cases still exercise normalized matching.
     # interview -> applied is a no-op.
     interview_id = _seed_job(
         store,
         email_id=prefix + "interview",
         dedupe_key=prefix + "-interview-key",
+        title="Interview Role",
         status="interview",
     )
     assert (
-        store.apply_email_status(prefix + "interview", _confirmation(signal="applied"), "linkedin")
+        store.apply_email_status(
+            prefix + "interview",
+            _confirmation(signal="applied", title="Interview Role"),
+            "linkedin",
+        )
         == []
     )
     assert _job_row(store, interview_id)["status"] == "interview"
@@ -516,9 +523,10 @@ def test_status_transitions_are_forward_only_and_ambiguity_is_ignored(
         store,
         email_id=prefix + "applied",
         dedupe_key=prefix + "-applied-key",
+        title="Applied Role",
         status="applied",
     )
-    rejection = _confirmation(signal="rejected", email_type="rejection")
+    rejection = _confirmation(signal="rejected", email_type="rejection", title="Applied Role")
     results = store.apply_email_status(prefix + "applied", rejection, "linkedin")
     store.conn.commit()
     assert len(results) == 1 and results[0].job_id == applied_id
@@ -530,9 +538,15 @@ def test_status_transitions_are_forward_only_and_ambiguity_is_ignored(
             store,
             email_id=prefix + "ambiguous-" + suffix,
             dedupe_key=prefix + "-ambiguous-" + suffix,
+            title="Ambiguous Role",
+            company="Wafer Technologies",
         )
     assert (
-        store.apply_email_status(prefix + "ambiguous", _confirmation(signal="applied"), "linkedin")
+        store.apply_email_status(
+            prefix + "ambiguous",
+            _confirmation(signal="applied", title="Ambiguous Role"),
+            "linkedin",
+        )
         == []
     )
     with store.conn.cursor() as cur:
